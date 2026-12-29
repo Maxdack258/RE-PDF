@@ -1,0 +1,58 @@
+# RE PDF
+
+**RE PDF** is a free, open-source (`MIT OR Apache-2.0`), ultra-lightweight, edit-first PDF editor for **Windows** written in pure **Rust** (`eframe`/`egui` + `pdfium-render` + `lopdf` + `Windows.Media.Ocr`). No Electron, no WebView2, no JavaScript runtimes.
+
+## Features
+- **High-DPI Async Viewer:** Non-blocking background PDFium raster worker with byte-bounded LRU page & thumbnail caching, smooth zoom (`Ctrl + Wheel`), panning (`Space + Drag` / middle click), encrypted PDF unlock prompts, drag-and-drop open, and CLI argument (`re-pdf.exe file.pdf`).
+- **Object Manipulation & Image/Logo Tools:** Select, marquee multi-select, move, resize (`Shift` aspect lock), rotate, snap guides, nudge with arrow keys, z-order (`Bring Forward` / `Send Backward`), drag-and-drop PNG/JPG/BMP/WebP placement, in-place image replacement, non-destructive crop, opacity, duplicate, and delete.
+- **Border-Aware In-Place Text Editing & Font Pipeline:** Groups adjacent glyph runs into editable lines/blocks without merging across table/form borders, preserves the original PDF font handle whenever glyphs are available (with round-trip verification), lazily discovers Windows system fonts (`fontdb` + `ttf-parser`), detects embedded subset prefixes (`ABCDEF+Font`), substitutes missing glyphs transparently, edits inline without leaving ghosted old text or white cover-up boxes, and adds new floating text boxes.
+- **Lossless Page Organizer:** Left-rail thumbnail zoom (`50%–150%`), drag-and-drop reordering, hover rotate/delete actions, and a full **Light-Table Grid** (`Pages` mode) supporting multi-select, duplicate, blank page insert, `CropBox` margins, merge, and range extraction (`"1, 3-5, 8-end"`).
+- **Full Metadata Manager:** Standard `/Info` dictionary + custom key-value pairs, `D:YYYYMMDDHHmmSSOHH'mm'` date inputs with timezone & `ModDate` freeze toggle, `/Info ↔ XMP` sync, **Raw XMP XML** validator, **Privacy Risk Audit** badge, **One-Click Strip All Metadata** (including `/PieceInfo` and trailer `/ID`), and live diff preview.
+- **Forms, Signature Vault, Annotations, True Redaction & Native OCR:**
+  - Inspect, fill, and flatten interactive AcroForm fields (`Text`, `Checkbox`, `Radio`, `ComboBox`, `ListBox`).
+  - Local **Signature Vault** (`%APPDATA%\RE-PDF\signatures`) with freehand drawing pad and transparent PNG import.
+  - Author Highlight, Underline, Strikeout, Sticky Note, Rectangle, Arrow, and Freehand Ink annotations with explicit `/AP /N` appearance streams.
+  - **True stream-level security redaction** purging intersecting text glyphs, vector paths, annotations, and raster image pixels before burning the permanent fill rectangle.
+  - **Zero-bloat offline Windows OCR** via `Windows.Media.Ocr` embedding an invisible searchable `3 Tr` text layer with 0 MB of bundled third-party OCR binaries.
+- **Safe Non-Destructive Workflow:** Two-Stage Atomic Save Pipeline (`<file>.repdf.tmp` → verify → replace), **Save & Optimize** (prune + renumber + Flate compression), and deterministic Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
+- **Integrated Frameless Workspace:** Soft dark-grey default theme with Sun/Moon toggle to the warm editorial light palette (`#F4F3EE`, `#FFFFFF`, `#B1ADA1`, `#2A2825`, `#C15F3C`).
+
+## Installation (Windows x64)
+Download the latest release from [GitHub Releases](https://github.com/Maxdack258/RE-PDF/releases):
+- **Installer:** `RE-PDF-Setup-0.1.0-x64.exe` (includes optional `.pdf` *Open With* registration and desktop shortcut)
+- **Portable:** `RE-PDF-0.1.0-windows-x64-portable.zip` (extract and run `re-pdf.exe`)
+
+## Building Locally (Windows)
+```powershell
+# 1. Fetch official Windows x64 pdfium.dll into vendor\pdfium and target\debug
+.\scripts\fetch-pdfium.ps1 -CopyToDebug
+
+# 2. Check, test, and run
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo run -p repdf-ui
+```
+
+### Compact Release Build & Installer
+```powershell
+cargo build --release --workspace
+Copy-Item vendor\pdfium\pdfium.dll target\release\pdfium.dll
+# Optional installer (requires Inno Setup ISCC):
+iscc scripts\re-pdf-installer.iss
+```
+
+## Keyboard Shortcuts
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+O` | Open PDF |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+Wheel` / `Ctrl++` / `Ctrl+-` | Zoom |
+| `Ctrl+0` / `Ctrl+1` | Fit Width / 100% |
+| `Space + Drag` / Middle Drag | Pan |
+| `Arrow Keys` (`Shift` for 10 pt) | Nudge selected objects |
+| `Delete` / `Backspace` | Delete selected objects |
+| `Double-click text` | Edit text inline (`Ctrl+Enter` apply, `Esc` cancel) |
+
+## License
+Dual-licensed under either **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)) at your option.

@@ -1,0 +1,25 @@
+[package]
+name = "repdf-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Engine-agnostic PDF domain logic, PDFium loader, lopdf surgery, and test fixtures for RE PDF."
+
+[dependencies]
+chrono.workspace = true
+fontdb.workspace = true
+image.workspace = true
+lopdf.workspace = true
+pdfium-render.workspace = true
+quick-xml.workspace = true
+thiserror.workspace = true
+ttf-parser.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
+[lints]
+workspace = true

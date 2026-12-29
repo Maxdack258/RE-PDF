@@ -1,0 +1,78 @@
+//! Core domain library for **RE PDF**.
+//!
+//! Strictly decoupled from the GUI layer (`repdf-ui`). All PDFium calls must
+//! remain isolated on a single dedicated worker thread because PDFium itself is
+//! not safe for concurrent multi-threaded mutation.
+
+pub mod annotations;
+pub mod cache;
+pub mod coords;
+pub mod document;
+pub mod error;
+pub mod fixtures;
+pub mod fonts;
+pub mod forms;
+pub mod history;
+pub mod metadata;
+pub mod ocr;
+pub mod pages;
+pub mod pdfium_loader;
+pub mod redaction;
+pub mod save;
+pub mod signatures;
+pub mod text;
+pub mod worker;
+
+pub use annotations::{NewAnnotation, add_annotation_to_bytes};
+pub use cache::{ByteBoundedLruCache, DEFAULT_PAGE_CACHE_BYTES, DEFAULT_THUMB_CACHE_BYTES};
+pub use coords::{
+    AffineMatrix, HandleKind, PageCoordinateTransform, PdfRectPt, Point2D, ScreenRect, SnapGuide,
+    SnapResult, compute_snap_guides, hit_test_topmost, resize_pdf_rect, select_in_marquee,
+};
+pub use document::{
+    DEFAULT_MAX_TEXTURE_SIDE, DocumentSummary, ImageCrop, LOGICAL_PX_PER_PT,
+    MAX_SINGLE_PAGE_BYTES, MAX_ZOOM, MIN_ZOOM, PageMetrics, PageObjectKind, PageObjectSummary,
+    RenderDimensions, RenderKind, THUMBNAIL_MAX_SIDE_PX, compute_fit_page_zoom,
+    compute_fit_width_zoom, compute_page_render_dimensions, compute_thumbnail_dimensions,
+};
+pub use error::CoreError;
+pub use fonts::{
+    ParsedPdfFontName, ResolvedFont, Std14Fallback, SystemFontCatalog,
+    check_font_bytes_glyph_coverage, missing_glyphs_in_font_bytes, normalize_known_font_family,
+    parse_subset_font_name, parse_subset_font_name_with_family,
+};
+pub use forms::{
+    FormFieldInfo, FormFieldKind, FormFieldUpdate, apply_form_values, flatten_acroforms,
+    inspect_form_fields,
+};
+pub use history::{Command, DocumentCommand, HistoryStack};
+pub use metadata::{
+    DiffKind, MetadataDiffEntry, MetadataDocument, MetadataMutation, PdfDate, PrivacyAuditReport,
+    PrivacyRiskLevel, STANDARD_INFO_KEYS, TrappedValue, apply_metadata_to_doc, audit_privacy_risks,
+    build_synced_xmp_packet, diff_metadata, read_metadata_from_bytes, read_metadata_from_doc,
+    validate_xml_well_formed,
+};
+pub use ocr::{OcrWordResult, embed_invisible_ocr_layer, run_windows_ocr_rgba};
+pub use pages::{
+    CropMarginsPt, PageOperation, apply_page_operation, delete_pages, duplicate_pages,
+    extract_pages, insert_blank_page, merge_pdfs, parse_page_ranges, reorder_pages,
+    reset_page_crop_box, rotate_pages, set_page_crop_margins,
+};
+pub use pdfium_loader::{
+    PDFIUM_DLL_ENV_VAR, PdfiumSearchConfig, candidate_pdfium_paths, load_pdfium,
+    load_pdfium_from_path, locate_pdfium_library,
+};
+pub use redaction::{
+    RedactionMark, RedactionSummary, apply_redactions, verify_redacted_text_absent,
+};
+pub use save::{Stage2SaveOptions, atomic_temp_path, commit_stage2_atomic};
+pub use signatures::{
+    SavedSignature, default_signature_vault_dir, delete_signature, list_signatures,
+    rasterize_signature_strokes, save_signature_png,
+};
+pub use text::{
+    TextAlign, TextBlock, TextObjectInfo, TextRun, TextStyle, cluster_text_runs,
+    cluster_text_runs_with_paths, compute_aligned_line_x, estimate_text_width_pt,
+    find_block_for_object,
+};
+pub use worker::{DocumentWorker, WorkerCommand, WorkerEvent};
