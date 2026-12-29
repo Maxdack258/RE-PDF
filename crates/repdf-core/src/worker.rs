@@ -28,6 +28,9 @@ use crate::pages::{PageOperation, apply_page_operation, extract_pages};
 use crate::pdfium_loader::{PdfiumSearchConfig, load_pdfium};
 use crate::redaction::{RedactionMark, RedactionSummary, apply_redactions};
 use crate::save::{Stage2SaveOptions, commit_stage2_atomic};
+use crate::stream_patch::{
+    OriginalObjMeta, PagePatchOp, PageStreamPatch, PatchedTextPayload, apply_stream_patches,
+};
 use crate::text::{TextObjectInfo, TextStyle, compute_aligned_line_x, estimate_text_width_pt};
 use image::{DynamicImage, RgbaImage};
 use pdfium_render::prelude::{
@@ -443,16 +446,29 @@ struct DetachedImageSnapshot {
     matrix: AffineMatrix,
 }
 
+#[derive(Clone)]
+enum TrackedObjectMeta {
+    Original(OriginalObjMeta),
+    Added {
+        is_image: bool,
+        replaced_orig_uids: Vec<u64>,
+        text_payload: Option<PatchedTextPayload>,
+    },
+}
+
 enum DetachedEntry<'a> {
     Object {
         object: PdfPageObject<'a>,
         image_source: Option<ImageSourceState>,
+        uid: Option<u64>,
     },
     ReplacedImage(DetachedImageSnapshot),
     /// Lossless bidirectional swap storing detached original/replacement text runs.
     TextGroup {
         /// Detached inactive objects paired with their exact z-order indices.
         inactive: Vec<(usize, PdfPageObject<'a>)>,
+        /// Stable `uid`s matching `inactive` element-for-element for lossless stream patching.
+        inactive_uids: Vec<u64>,
         /// Currently attached live z-order indices on `page_index`.
         active_indices: Vec<usize>,
         /// True when the edited/new text objects are currently attached to the page.
@@ -517,6 +533,13 @@ struct SessionState<'a> {
     graveyard: HashMap<u64, DetachedEntry<'a>>,
     image_sources: HashMap<(usize, usize), ImageSourceState>,
     object_opacities: HashMap<(usize, usize), f32>,
+    /// Stable object UIDs mapped by `(page_index, live_obj_index)` for lossless `lopdf` patching.
+    live_obj_uids: HashMap<(usize, usize), u64>,
+    /// Origin metadata keyed by stable object UID (original snapshot or added payload).
+    obj_meta: HashMap<u64, TrackedObjectMeta>,
+    /// Original UIDs tracked for each page once loaded into `live_pages`.
+    page_orig_uids: HashMap<usize, Vec<u64>>,
+    next_obj_uid: u64,
     font_catalog: Option<SystemFontCatalog>,
     /// Loaded `PdfFontToken` cache keyed by `(family_lower, bold, italic, needs_cid)` so editing
     /// multiple blocks reuses one embedded font program per document and encoding mode.
@@ -548,6 +571,10 @@ impl<'a> SessionState<'a> {
             graveyard: HashMap::new(),
             image_sources: HashMap::new(),
             object_opacities: HashMap::new(),
+            live_obj_uids: HashMap::new(),
+            obj_meta: HashMap::new(),
+            page_orig_uids: HashMap::new(),
+            next_obj_uid: 1,
             font_catalog: None,
             loaded_font_tokens: HashMap::new(),
             latest_generation: 0,
@@ -565,6 +592,9 @@ impl<'a> SessionState<'a> {
         self.dirty_pages.clear();
         self.image_sources.clear();
         self.object_opacities.clear();
+        self.live_obj_uids.clear();
+        self.obj_meta.clear();
+        self.page_orig_uids.clear();
         self.loaded_font_tokens.clear();
         self.render_queue.clear();
         self.active_doc = None;
@@ -582,6 +612,9 @@ impl<'a> SessionState<'a> {
         self.dirty_pages.clear();
         self.image_sources.clear();
         self.object_opacities.clear();
+        self.live_obj_uids.clear();
+        self.obj_meta.clear();
+        self.page_orig_uids.clear();
         self.loaded_font_tokens.clear();
         self.render_queue.clear();
     }
@@ -647,9 +680,350 @@ impl<'a> SessionState<'a> {
         Ok((token, reason))
     }
 
+    fn alloc_obj_uid(&mut self) -> u64 {
+        let id = self.next_obj_uid;
+        self.next_obj_uid = self.next_obj_uid.wrapping_add(1).max(1);
+        id
+    }
+
+    fn snapshot_original_page_objects(&mut self, page_index: usize) {
+        if self.page_orig_uids.contains_key(&page_index) {
+            return;
+        }
+        let Some(page) = self.live_pages.get(&page_index) else {
+            return;
+        };
+        let (_, _, summaries) = self.inspect_page_snapshot(page, page_index);
+        let mut orig_uids = Vec::with_capacity(summaries.len());
+        for s in summaries {
+            let uid = self.alloc_obj_uid();
+            let ti = s.text_info.as_ref();
+            let meta = OriginalObjMeta {
+                orig_index: s.index,
+                kind: s.kind,
+                matrix: s.matrix,
+                bounds_pt: s.bounds_pt,
+                text: ti.map(|t| t.text.clone()),
+                raw_font_name: ti.map(|t| t.raw_font_name.clone()),
+                font_size_pt: ti.map(|t| t.font_size_pt).unwrap_or(12.0),
+                color_rgba: ti.map(|t| t.color_rgba).unwrap_or([0, 0, 0, 255]),
+                bold: ti.is_some_and(|t| t.bold),
+                italic: ti.is_some_and(|t| t.italic),
+                baseline_pt: ti
+                    .map(|t| t.baseline_origin_pt)
+                    .unwrap_or_else(|| Point2D::new(s.matrix.e, s.matrix.f)),
+                opacity: s.opacity,
+            };
+            self.obj_meta.insert(uid, TrackedObjectMeta::Original(meta));
+            self.live_obj_uids.insert((page_index, s.index), uid);
+            orig_uids.push(uid);
+        }
+        self.page_orig_uids.insert(page_index, orig_uids);
+    }
+
+    fn matrices_close(a: AffineMatrix, b: AffineMatrix) -> bool {
+        (a.a - b.a).abs() < 0.05
+            && (a.b - b.b).abs() < 0.05
+            && (a.c - b.c).abs() < 0.05
+            && (a.d - b.d).abs() < 0.05
+            && (a.e - b.e).abs() < 0.1
+            && (a.f - b.f).abs() < 0.1
+    }
+
+    fn colors_close(a: [u8; 4], b: [u8; 4]) -> bool {
+        a[0].abs_diff(b[0]) <= 3
+            && a[1].abs_diff(b[1]) <= 3
+            && a[2].abs_diff(b[2]) <= 3
+            && a[3].abs_diff(b[3]) <= 3
+    }
+
+    fn extract_live_image_rgba(
+        &self,
+        page_index: usize,
+        object_index: usize,
+    ) -> Option<(Arc<RgbaImage>, f32)> {
+        if let Some(src) = self.image_sources.get(&(page_index, object_index)) {
+            let processed = build_cropped_opacity_image(&src.original, src.crop, 1.0);
+            return Some((Arc::new(processed.to_rgba8()), src.opacity));
+        }
+        let (_, doc) = self.active_doc.as_ref()?;
+        let page = self.live_pages.get(&page_index)?;
+        let obj = page.objects().get(object_index).ok()?;
+        let img = obj.as_image_object()?;
+        let (w, h) = match (img.width(), img.height()) {
+            (Ok(w), Ok(h)) if w > 0 && h > 0 => (w.min(4096), h.min(4096)),
+            _ => (256, 256),
+        };
+        let dyn_img = img.get_processed_image_with_size(doc, w, h).ok()?;
+        let opacity = self
+            .object_opacities
+            .get(&(page_index, object_index))
+            .copied()
+            .unwrap_or(1.0);
+        Some((Arc::new(dyn_img.to_rgba8()), opacity))
+    }
+
+    /// Builds surgical `lopdf` patches for all dirty pages. Returns `None` if any
+    /// dirty page contains edits to unsupported object kinds (e.g. raw vector paths).
+    fn build_stream_patches(&self) -> Option<Vec<PageStreamPatch>> {
+        let mut dirty_list: Vec<usize> = self.dirty_pages.iter().copied().collect();
+        dirty_list.sort_unstable();
+        let mut patches = Vec::with_capacity(dirty_list.len());
+
+        for page_index in dirty_list {
+            let orig_uids = self.page_orig_uids.get(&page_index)?;
+            let page = self.live_pages.get(&page_index)?;
+            let live_len = page.objects().len();
+
+            // Map uid -> live index for quick lookup.
+            let mut uid_to_live: HashMap<u64, usize> = HashMap::with_capacity(live_len);
+            for i in 0..live_len {
+                if let Some(&uid) = self.live_obj_uids.get(&(page_index, i)) {
+                    uid_to_live.insert(uid, i);
+                } else {
+                    return None;
+                }
+            }
+
+            let mut ops: Vec<PagePatchOp> = Vec::new();
+            let mut claimed_orig_uids: HashSet<u64> = HashSet::new();
+
+            // First emit edits / overlays for active `Added` objects in current z-order.
+            for live_idx in 0..live_len {
+                let uid = *self.live_obj_uids.get(&(page_index, live_idx))?;
+                let Some(TrackedObjectMeta::Added {
+                    is_image,
+                    replaced_orig_uids,
+                    text_payload,
+                }) = self.obj_meta.get(&uid)
+                else {
+                    continue;
+                };
+                let obj = page.objects().get(live_idx).ok()?;
+                let cur_matrix = obj
+                    .matrix()
+                    .map(|m| AffineMatrix::new(m.a(), m.b(), m.c(), m.d(), m.e(), m.f()))
+                    .unwrap_or(AffineMatrix::IDENTITY);
+                let cur_opacity = self
+                    .object_opacities
+                    .get(&(page_index, live_idx))
+                    .copied()
+                    .unwrap_or(1.0);
+
+                if *is_image {
+                    let (rgba, img_op) = self.extract_live_image_rgba(page_index, live_idx)?;
+                    ops.push(PagePatchOp::AppendImage {
+                        matrix: cur_matrix,
+                        rgba,
+                        opacity: img_op.min(cur_opacity),
+                    });
+                } else if let Some(payload) = text_payload {
+                    let cur_baseline = if Self::matrices_close(cur_matrix, payload.orig_matrix_at_commit)
+                    {
+                        payload.baseline_pt
+                    } else {
+                        Point2D::new(cur_matrix.e, cur_matrix.f)
+                    };
+                    if replaced_orig_uids.is_empty() {
+                        ops.push(PagePatchOp::AppendText {
+                            text: payload.text.clone(),
+                            style: payload.style.clone(),
+                            matrix: cur_matrix,
+                            baseline_pt: cur_baseline,
+                            bounds_pt: payload.bounds_pt,
+                            line_height_pt: payload.line_height_pt,
+                            rotation_deg: payload.rotation_deg,
+                            aspect_x: payload.aspect_x,
+                            opacity: cur_opacity,
+                        });
+                    } else if replaced_orig_uids.len() == 1 {
+                        let orig_uid = replaced_orig_uids[0];
+                        let Some(TrackedObjectMeta::Original(orig)) = self.obj_meta.get(&orig_uid)
+                        else {
+                            return None;
+                        };
+                        claimed_orig_uids.insert(orig_uid);
+                        let style_unchanged = payload.preserve_original_font
+                            && Self::matrices_close(cur_matrix, payload.orig_matrix_at_commit)
+                            && (payload.style.font_size_pt - orig.font_size_pt).abs() < 0.2
+                            && Self::colors_close(payload.style.color_rgba, orig.color_rgba)
+                            && payload.style.bold == orig.bold
+                            && payload.style.italic == orig.italic
+                            && cur_opacity >= 0.999;
+                        ops.push(PagePatchOp::ReplaceText {
+                            orig: orig.clone(),
+                            new_text: payload.text.clone(),
+                            style: payload.style.clone(),
+                            baseline_pt: cur_baseline,
+                            matrix: cur_matrix,
+                            rotation_deg: payload.rotation_deg,
+                            aspect_x: payload.aspect_x,
+                            opacity: cur_opacity,
+                            preserve_original_font: payload.preserve_original_font,
+                            use_in_place_style: style_unchanged,
+                        });
+                    } else {
+                        // Multi-line clustered replacement: if line count matches originals and
+                        // user kept exact font/style/position, patch 1-to-1 in place!
+                        let new_lines: Vec<&str> = payload
+                            .text
+                            .split('\n')
+                            .map(|l| l.trim_end_matches('\r'))
+                            .collect();
+                        let style_unchanged = payload.preserve_original_font
+                            && Self::matrices_close(cur_matrix, payload.orig_matrix_at_commit)
+                            && cur_opacity >= 0.999;
+                        let mut orig_metas = Vec::with_capacity(replaced_orig_uids.len());
+                        for &ou in replaced_orig_uids {
+                            let Some(TrackedObjectMeta::Original(om)) = self.obj_meta.get(&ou) else {
+                                return None;
+                            };
+                            claimed_orig_uids.insert(ou);
+                            orig_metas.push(om.clone());
+                        }
+                        if style_unchanged && new_lines.len() == orig_metas.len() {
+                            for (om, nl) in orig_metas.into_iter().zip(new_lines) {
+                                let same_line_style =
+                                    (payload.style.font_size_pt - om.font_size_pt).abs() < 0.2
+                                        && Self::colors_close(payload.style.color_rgba, om.color_rgba)
+                                        && payload.style.bold == om.bold
+                                        && payload.style.italic == om.italic;
+                                ops.push(PagePatchOp::ReplaceText {
+                                    baseline_pt: om.baseline_pt,
+                                    matrix: om.matrix,
+                                    orig: om,
+                                    new_text: nl.to_string(),
+                                    style: payload.style.clone(),
+                                    rotation_deg: payload.rotation_deg,
+                                    aspect_x: payload.aspect_x,
+                                    opacity: cur_opacity,
+                                    preserve_original_font: true,
+                                    use_in_place_style: same_line_style,
+                                });
+                            }
+                        } else {
+                            for om in orig_metas {
+                                ops.push(PagePatchOp::DeleteOriginalText { orig: om });
+                            }
+                            ops.push(PagePatchOp::AppendText {
+                                text: payload.text.clone(),
+                                style: payload.style.clone(),
+                                matrix: cur_matrix,
+                                baseline_pt: cur_baseline,
+                                bounds_pt: payload.bounds_pt,
+                                line_height_pt: payload.line_height_pt,
+                                rotation_deg: payload.rotation_deg,
+                                aspect_x: payload.aspect_x,
+                                opacity: cur_opacity,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Now inspect all original objects for deletions, transforms, opacity, or image replaces.
+            for &orig_uid in orig_uids {
+                if claimed_orig_uids.contains(&orig_uid) {
+                    continue;
+                }
+                let Some(TrackedObjectMeta::Original(orig)) = self.obj_meta.get(&orig_uid) else {
+                    continue;
+                };
+                match uid_to_live.get(&orig_uid).copied() {
+                    None => match orig.kind {
+                        PageObjectKind::Text => {
+                            ops.push(PagePatchOp::DeleteOriginalText { orig: orig.clone() });
+                        }
+                        PageObjectKind::Image => {
+                            ops.push(PagePatchOp::DeleteOriginalImage { orig: orig.clone() });
+                        }
+                        _ => return None,
+                    },
+                    Some(live_idx) => {
+                        let obj = page.objects().get(live_idx).ok()?;
+                        let cur_matrix = obj
+                            .matrix()
+                            .map(|m| AffineMatrix::new(m.a(), m.b(), m.c(), m.d(), m.e(), m.f()))
+                            .unwrap_or(AffineMatrix::IDENTITY);
+                        let matrix_changed = !Self::matrices_close(cur_matrix, orig.matrix);
+                        let opacity_override =
+                            self.object_opacities.get(&(page_index, live_idx)).copied();
+                        let opacity_changed = opacity_override
+                            .is_some_and(|op| (op - orig.opacity).abs() > 0.01);
+                        let image_replaced =
+                            orig.kind == PageObjectKind::Image
+                                && self.image_sources.contains_key(&(page_index, live_idx));
+
+                        if !matrix_changed && !opacity_changed && !image_replaced {
+                            continue;
+                        }
+                        match orig.kind {
+                            PageObjectKind::Image => {
+                                let (rgba, img_op) =
+                                    self.extract_live_image_rgba(page_index, live_idx)?;
+                                ops.push(PagePatchOp::DeleteOriginalImage { orig: orig.clone() });
+                                ops.push(PagePatchOp::AppendImage {
+                                    matrix: cur_matrix,
+                                    rgba,
+                                    opacity: opacity_override.unwrap_or(img_op),
+                                });
+                            }
+                            PageObjectKind::Text => {
+                                let text = orig.text.clone()?;
+                                let family = parse_subset_font_name_with_family(
+                                    orig.raw_font_name.as_deref().unwrap_or("Arial"),
+                                    None,
+                                )
+                                .family;
+                                let sy = (cur_matrix.c * cur_matrix.c + cur_matrix.d * cur_matrix.d)
+                                    .sqrt()
+                                    .max(0.01);
+                                let sx = (cur_matrix.a * cur_matrix.a + cur_matrix.b * cur_matrix.b)
+                                    .sqrt();
+                                let aspect_x = (sx / sy).clamp(0.5, 2.0);
+                                let style = TextStyle {
+                                    font_family: family,
+                                    font_size_pt: orig.font_size_pt,
+                                    color_rgba: orig.color_rgba,
+                                    bold: orig.bold,
+                                    italic: orig.italic,
+                                    align: crate::text::TextAlign::Left,
+                                };
+                                ops.push(PagePatchOp::ReplaceText {
+                                    orig: orig.clone(),
+                                    new_text: text,
+                                    style,
+                                    baseline_pt: Point2D::new(cur_matrix.e, cur_matrix.f),
+                                    matrix: cur_matrix,
+                                    rotation_deg: cur_matrix.rotation_degrees(),
+                                    aspect_x,
+                                    opacity: opacity_override.unwrap_or(orig.opacity),
+                                    preserve_original_font: true,
+                                    use_in_place_style: false,
+                                });
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+
+            if !ops.is_empty() {
+                patches.push(PageStreamPatch { page_index, ops });
+            }
+        }
+
+        Some(patches)
+    }
+
     /// Captures the most faithful byte representation of the active document.
-    /// When no PDFium object edits are pending, returns raw file / `source_bytes`
-    /// verbatim so CMYK, Spot, and marked-content streams remain untouched.
+    ///
+    /// - Clean documents return raw source bytes verbatim.
+    /// - Dirty pages edited via text/image/object commands are patched surgically
+    ///   with `lopdf` (`stream_patch`), never invoking PDFium's `FPDFPage_GenerateContent`
+    ///   so CMYK colors, `/OC BMC`, `W n` clips, `Tr`, and `TJ` kerning stay intact across
+    ///   Chrome, Edge, Acrobat, Preview, and PDFium.
+    /// - Falls back to PDFium regeneration only for encrypted PDFs or unsupported edits.
     fn snapshot_document_bytes(&mut self, generation: u64) -> Result<Vec<u8>, String> {
         let Some((doc_gen, _)) = self.active_doc.as_ref() else {
             return Err("No document open".to_string());
@@ -658,15 +1032,29 @@ impl<'a> SessionState<'a> {
             return Err("Stale document generation".to_string());
         }
 
-        if self.dirty_pages.is_empty() && self.active_password.is_none() {
+        let raw_source = if self.active_password.is_none() {
             if let Some(ref bytes) = self.source_bytes {
-                return Ok(bytes.clone());
+                Some(bytes.clone())
+            } else if let Some(ref path) = self.active_path {
+                std::fs::read(path).ok()
+            } else {
+                None
             }
-            if let Some(ref path) = self.active_path
-                && let Ok(bytes) = std::fs::read(path)
-            {
-                return Ok(bytes);
-            }
+        } else {
+            None
+        };
+
+        if self.dirty_pages.is_empty()
+            && let Some(bytes) = raw_source
+        {
+            return Ok(bytes);
+        }
+
+        if let Some(ref raw_bytes) = raw_source
+            && let Some(patches) = self.build_stream_patches()
+            && let Ok(outcome) = apply_stream_patches(raw_bytes, &patches)
+        {
+            return Ok(outcome.bytes);
         }
 
         let dirty_list: Vec<usize> = self.dirty_pages.iter().copied().collect();
@@ -754,6 +1142,7 @@ impl<'a> SessionState<'a> {
                 .map_err(|e| format!("Could not load page {}: {e}", page_index + 1))?;
             page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
             self.live_pages.insert(page_index, page);
+            self.snapshot_original_page_objects(page_index);
         }
         self.live_pages
             .get_mut(&page_index)
@@ -812,13 +1201,14 @@ impl<'a> SessionState<'a> {
         match probe {
             BytesProbe::Ok => match self
                 .pdfium
-                .load_pdf_from_byte_vec(bytes, password.as_deref())
+                .load_pdf_from_byte_vec(bytes.clone(), password.as_deref())
             {
                 Ok(doc) => {
                     self.clear_document_state();
                     let summary = build_document_summary(&doc, name, None);
                     self.active_password = password;
                     self.active_doc = Some((generation, doc));
+                    self.source_bytes = Some(bytes);
                     self.emit(WorkerEvent::DocumentOpened {
                         generation,
                         summary,
@@ -1081,6 +1471,14 @@ impl<'a> SessionState<'a> {
                 self.object_opacities.insert((p, i - 1), v);
             }
         }
+        let uid_entries: Vec<_> = self.live_obj_uids.drain().collect();
+        for ((p, i), v) in uid_entries {
+            if p != page_index || i < removed_index {
+                self.live_obj_uids.insert((p, i), v);
+            } else if i > removed_index {
+                self.live_obj_uids.insert((p, i - 1), v);
+            }
+        }
     }
 
     fn shift_index_maps_on_insert(&mut self, page_index: usize, inserted_index: usize) {
@@ -1098,6 +1496,14 @@ impl<'a> SessionState<'a> {
                 self.object_opacities.insert((p, i + 1), v);
             } else {
                 self.object_opacities.insert((p, i), v);
+            }
+        }
+        let uid_entries: Vec<_> = self.live_obj_uids.drain().collect();
+        for ((p, i), v) in uid_entries {
+            if p == page_index && i >= inserted_index {
+                self.live_obj_uids.insert((p, i + 1), v);
+            } else {
+                self.live_obj_uids.insert((p, i), v);
             }
         }
     }
@@ -1360,6 +1766,7 @@ impl<'a> SessionState<'a> {
                         self.dirty_pages.insert(page_index);
                         let saved_img = self.image_sources.remove(&(page_index, from_index));
                         let saved_op = self.object_opacities.remove(&(page_index, from_index));
+                        let saved_uid = self.live_obj_uids.remove(&(page_index, from_index));
                         self.shift_index_maps_on_remove(page_index, from_index);
                         self.shift_index_maps_on_insert(page_index, to_index);
                         if let Some(img) = saved_img {
@@ -1367,6 +1774,9 @@ impl<'a> SessionState<'a> {
                         }
                         if let Some(op) = saved_op {
                             self.object_opacities.insert((page_index, to_index), op);
+                        }
+                        if let Some(uid) = saved_uid {
+                            self.live_obj_uids.insert((page_index, to_index), uid);
                         }
                         self.emit_page_mutated(generation, page_index, Some(to_index));
                     }
@@ -1393,12 +1803,14 @@ impl<'a> SessionState<'a> {
                         self.dirty_pages.insert(page_index);
                         let image_source = self.image_sources.remove(&(page_index, object_index));
                         self.object_opacities.remove(&(page_index, object_index));
+                        let uid = self.live_obj_uids.remove(&(page_index, object_index));
                         self.shift_index_maps_on_remove(page_index, object_index);
                         self.graveyard.insert(
                             graveyard_id,
                             DetachedEntry::Object {
                                 object,
                                 image_source,
+                                uid,
                             },
                         );
                         self.emit_page_mutated(generation, page_index, None);
@@ -1425,6 +1837,7 @@ impl<'a> SessionState<'a> {
                 let DetachedEntry::Object {
                     object,
                     image_source,
+                    uid,
                 } = entry
                 else {
                     self.graveyard.insert(graveyard_id, entry);
@@ -1446,6 +1859,9 @@ impl<'a> SessionState<'a> {
                         self.shift_index_maps_on_insert(page_index, idx);
                         if let Some(src) = image_source {
                             self.image_sources.insert((page_index, idx), src);
+                        }
+                        if let Some(uid) = uid {
+                            self.live_obj_uids.insert((page_index, idx), uid);
                         }
                         self.emit_page_mutated(generation, page_index, Some(idx));
                     }
@@ -1501,6 +1917,16 @@ impl<'a> SessionState<'a> {
                 match result {
                     Ok(new_idx) => {
                         self.dirty_pages.insert(page_index);
+                        let uid = self.alloc_obj_uid();
+                        self.obj_meta.insert(
+                            uid,
+                            TrackedObjectMeta::Added {
+                                is_image: true,
+                                replaced_orig_uids: Vec::new(),
+                                text_payload: None,
+                            },
+                        );
+                        self.live_obj_uids.insert((page_index, new_idx), uid);
                         self.image_sources.insert(
                             (page_index, new_idx),
                             ImageSourceState {
@@ -1778,6 +2204,16 @@ impl<'a> SessionState<'a> {
                 match result {
                     Ok(new_idx) => {
                         self.dirty_pages.insert(page_index);
+                        let uid = self.alloc_obj_uid();
+                        self.obj_meta.insert(
+                            uid,
+                            TrackedObjectMeta::Added {
+                                is_image: true,
+                                replaced_orig_uids: Vec::new(),
+                                text_payload: None,
+                            },
+                        );
+                        self.live_obj_uids.insert((page_index, new_idx), uid);
                         self.image_sources.insert((page_index, new_idx), src);
                         self.emit(WorkerEvent::ObjectDuplicated {
                             generation,
@@ -2310,10 +2746,63 @@ impl<'a> SessionState<'a> {
                 match res {
                     Ok((orig_entries, active_indices, select)) => {
                         self.dirty_pages.insert(page_index);
+                        // Detach original UIDs in descending order matching `orig_entries`.
+                        let mut detached_uids_rev = Vec::with_capacity(orig_entries.len());
+                        let mut replaced_orig_uids = Vec::with_capacity(orig_entries.len());
+                        for &(idx, _) in orig_entries.iter().rev() {
+                            let uid = self.live_obj_uids.remove(&(page_index, idx));
+                            self.image_sources.remove(&(page_index, idx));
+                            self.object_opacities.remove(&(page_index, idx));
+                            self.shift_index_maps_on_remove(page_index, idx);
+                            if let Some(u) = uid {
+                                detached_uids_rev.push(u);
+                                replaced_orig_uids.push(u);
+                            } else {
+                                detached_uids_rev.push(0);
+                            }
+                        }
+                        detached_uids_rev.reverse();
+                        replaced_orig_uids.reverse();
+                        let lead_matrix = active_indices
+                            .first()
+                            .and_then(|&li| self.live_pages.get(&page_index)?.objects().get(li).ok())
+                            .and_then(|o| o.matrix().ok())
+                            .map(|m| AffineMatrix::new(m.a(), m.b(), m.c(), m.d(), m.e(), m.f()))
+                            .unwrap_or(AffineMatrix::IDENTITY);
+                        for (offset, &tidx) in active_indices.iter().enumerate() {
+                            self.shift_index_maps_on_insert(page_index, tidx);
+                            let uid = self.alloc_obj_uid();
+                            let meta = if offset == 0 {
+                                TrackedObjectMeta::Added {
+                                    is_image: false,
+                                    replaced_orig_uids: replaced_orig_uids.clone(),
+                                    text_payload: Some(PatchedTextPayload {
+                                        text: new_text.clone(),
+                                        style: style.clone(),
+                                        baseline_pt: baseline_origin_pt,
+                                        bounds_pt: block_bounds_pt,
+                                        line_height_pt,
+                                        rotation_deg,
+                                        aspect_x: original_aspect_x,
+                                        preserve_original_font,
+                                        orig_matrix_at_commit: lead_matrix,
+                                    }),
+                                }
+                            } else {
+                                TrackedObjectMeta::Added {
+                                    is_image: false,
+                                    replaced_orig_uids: Vec::new(),
+                                    text_payload: None,
+                                }
+                            };
+                            self.obj_meta.insert(uid, meta);
+                            self.live_obj_uids.insert((page_index, tidx), uid);
+                        }
                         self.graveyard.insert(
                             graveyard_id,
                             DetachedEntry::TextGroup {
                                 inactive: orig_entries,
+                                inactive_uids: detached_uids_rev,
                                 active_indices,
                                 active_is_new: true,
                             },
@@ -2400,10 +2889,46 @@ impl<'a> SessionState<'a> {
                 match res {
                     Ok((active_indices, select)) => {
                         self.dirty_pages.insert(page_index);
+                        let lead_matrix = active_indices
+                            .first()
+                            .and_then(|&li| self.live_pages.get(&page_index)?.objects().get(li).ok())
+                            .and_then(|o| o.matrix().ok())
+                            .map(|m| AffineMatrix::new(m.a(), m.b(), m.c(), m.d(), m.e(), m.f()))
+                            .unwrap_or(AffineMatrix::IDENTITY);
+                        for (offset, &tidx) in active_indices.iter().enumerate() {
+                            self.shift_index_maps_on_insert(page_index, tidx);
+                            let uid = self.alloc_obj_uid();
+                            let meta = if offset == 0 {
+                                TrackedObjectMeta::Added {
+                                    is_image: false,
+                                    replaced_orig_uids: Vec::new(),
+                                    text_payload: Some(PatchedTextPayload {
+                                        text: text.clone(),
+                                        style: style.clone(),
+                                        baseline_pt: origin_pt,
+                                        bounds_pt: bounds,
+                                        line_height_pt: line_height,
+                                        rotation_deg: 0.0,
+                                        aspect_x: 1.0,
+                                        preserve_original_font: false,
+                                        orig_matrix_at_commit: lead_matrix,
+                                    }),
+                                }
+                            } else {
+                                TrackedObjectMeta::Added {
+                                    is_image: false,
+                                    replaced_orig_uids: Vec::new(),
+                                    text_payload: None,
+                                }
+                            };
+                            self.obj_meta.insert(uid, meta);
+                            self.live_obj_uids.insert((page_index, tidx), uid);
+                        }
                         self.graveyard.insert(
                             graveyard_id,
                             DetachedEntry::TextGroup {
                                 inactive: Vec::new(),
+                                inactive_uids: Vec::new(),
                                 active_indices,
                                 active_is_new: true,
                             },
@@ -2440,6 +2965,7 @@ impl<'a> SessionState<'a> {
                 };
                 let DetachedEntry::TextGroup {
                     inactive,
+                    inactive_uids,
                     active_indices,
                     active_is_new,
                 } = entry
@@ -2452,6 +2978,7 @@ impl<'a> SessionState<'a> {
                         graveyard_id,
                         DetachedEntry::TextGroup {
                             inactive,
+                            inactive_uids,
                             active_indices,
                             active_is_new,
                         },
@@ -2459,17 +2986,26 @@ impl<'a> SessionState<'a> {
                     return true;
                 }
 
+                let mut sorted_active_for_uids = active_indices.clone();
+                sorted_active_for_uids.sort_unstable();
+                let mut detached_order_indices: Vec<usize> = Vec::new();
+                let mut restored_order_pairs: Vec<(usize, u64)> = inactive
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (idx, _))| (*idx, inactive_uids.get(i).copied().unwrap_or(0)))
+                    .collect();
+                restored_order_pairs.sort_by_key(|(idx, _)| *idx);
+
                 let res = self
                     .ensure_live_page_mut(generation, page_index)
                     .and_then(|page| {
                         // Detach current active indices (descending).
-                        let mut sorted_active = active_indices.clone();
-                        sorted_active.sort_unstable();
                         let mut newly_detached_rev = Vec::new();
-                        for &idx in sorted_active.iter().rev() {
+                        for &idx in sorted_active_for_uids.iter().rev() {
                             if idx < page.objects().len()
                                 && let Ok(obj) = page.objects_mut().remove_object_at_index(idx)
                             {
+                                detached_order_indices.push(idx);
                                 newly_detached_rev.push((idx, obj));
                             }
                         }
@@ -2492,11 +3028,27 @@ impl<'a> SessionState<'a> {
                 match res {
                     Ok((newly_detached, new_active)) => {
                         self.dirty_pages.insert(page_index);
+                        let mut newly_detached_uids_rev = Vec::with_capacity(detached_order_indices.len());
+                        for idx in detached_order_indices {
+                            let uid = self.live_obj_uids.remove(&(page_index, idx));
+                            self.image_sources.remove(&(page_index, idx));
+                            self.object_opacities.remove(&(page_index, idx));
+                            self.shift_index_maps_on_remove(page_index, idx);
+                            newly_detached_uids_rev.push(uid.unwrap_or(0));
+                        }
+                        newly_detached_uids_rev.reverse();
+                        for (&clamped, (_, restored_uid)) in new_active.iter().zip(restored_order_pairs.into_iter()) {
+                            self.shift_index_maps_on_insert(page_index, clamped);
+                            if restored_uid != 0 {
+                                self.live_obj_uids.insert((page_index, clamped), restored_uid);
+                            }
+                        }
                         let select = new_active.first().copied();
                         self.graveyard.insert(
                             graveyard_id,
                             DetachedEntry::TextGroup {
                                 inactive: newly_detached,
+                                inactive_uids: newly_detached_uids_rev,
                                 active_indices: new_active,
                                 active_is_new: to_new,
                             },

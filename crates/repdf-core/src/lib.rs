@@ -20,6 +20,7 @@ pub mod pdfium_loader;
 pub mod redaction;
 pub mod save;
 pub mod signatures;
+pub mod stream_patch;
 pub mod text;
 pub mod worker;
 
@@ -69,6 +70,10 @@ pub use save::{Stage2SaveOptions, atomic_temp_path, commit_stage2_atomic};
 pub use signatures::{
     SavedSignature, default_signature_vault_dir, delete_signature, list_signatures,
     rasterize_signature_strokes, save_signature_png,
+};
+pub use stream_patch::{
+    OriginalObjMeta, PagePatchOp, PageStreamPatch, PatchedTextPayload, StreamPatchOutcome,
+    apply_stream_patches,
 };
 pub use text::{
     TextAlign, TextBlock, TextObjectInfo, TextRun, TextStyle, cluster_text_runs,

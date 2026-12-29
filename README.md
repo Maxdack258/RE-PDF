@@ -14,13 +14,13 @@
   - Author Highlight, Underline, Strikeout, Sticky Note, Rectangle, Arrow, and Freehand Ink annotations with explicit `/AP /N` appearance streams.
   - **True stream-level security redaction** purging intersecting text glyphs, vector paths, annotations, and raster image pixels before burning the permanent fill rectangle.
   - **Zero-bloat offline Windows OCR** via `Windows.Media.Ocr` embedding an invisible searchable `3 Tr` text layer with 0 MB of bundled third-party OCR binaries.
-- **Safe Non-Destructive Workflow:** Two-Stage Atomic Save Pipeline (`<file>.repdf.tmp` → verify → replace), **Save & Optimize** (prune + renumber + Flate compression), and deterministic Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
+- **Safe Non-Destructive Workflow:** Two-Stage Atomic Save Pipeline (`<file>.repdf.tmp` → verify → replace) with a **lossless surgical `lopdf` content-stream patcher** (preserves CMYK, `/OC BMC`, `W n` clips, `TJ` kerning, `Tr`, and original fonts without invoking PDFium's stream-rewriting generator), **Save & Optimize** (prune + renumber + Flate compression), and deterministic Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
 - **Integrated Frameless Workspace:** Soft dark-grey default theme with Sun/Moon toggle to the warm editorial light palette (`#F4F3EE`, `#FFFFFF`, `#B1ADA1`, `#2A2825`, `#C15F3C`).
 
 ## Installation (Windows x64)
 Download the latest release from [GitHub Releases](https://github.com/Maxdack258/RE-PDF/releases):
-- **Installer:** `RE-PDF-Setup-0.1.0-x64.exe` (includes optional `.pdf` *Open With* registration and desktop shortcut)
-- **Portable:** `RE-PDF-0.1.0-windows-x64-portable.zip` (extract and run `re-pdf.exe`)
+- **Installer:** `RE-PDF-Setup-0.1.1-x64.exe` (includes optional `.pdf` *Open With* registration and desktop shortcut)
+- **Portable:** `RE-PDF-0.1.1-windows-x64-portable.zip` (extract and run `re-pdf.exe`)
 
 ## Building Locally (Windows)
 ```powershell
