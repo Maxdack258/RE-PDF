@@ -48,6 +48,7 @@ pub enum NewAnnotation {
         strokes_pt: Vec<Vec<Point2D>>,
         color_rgb: [u8; 3],
         stroke_width_pt: f32,
+        opacity: f32,
     },
 }
 
@@ -94,17 +95,21 @@ fn make_ap_stream(
     bbox: PdfRectPt,
     content: String,
     alpha: Option<f32>,
+    blend_multiply: bool,
 ) -> ObjectId {
     let n = bbox.normalized();
     let mut resources = Dictionary::new();
     let mut prefix = String::new();
     if let Some(ca) = alpha {
-        let gs = doc.add_object(Object::Dictionary(dictionary! {
+        let mut gs_dict = dictionary! {
             "Type" => "ExtGState",
-            "ca" => Object::Real(ca.into()),
-            "CA" => Object::Real(ca.into()),
-            "BM" => "Multiply",
-        }));
+            "ca" => Object::Real(ca.clamp(0.0, 1.0).into()),
+            "CA" => Object::Real(ca.clamp(0.0, 1.0).into()),
+        };
+        if blend_multiply {
+            gs_dict.set("BM", "Multiply");
+        }
+        let gs = doc.add_object(Object::Dictionary(gs_dict));
         resources.set("ExtGState", Object::Dictionary(dictionary! { "GS1" => gs }));
         prefix.push_str("/GS1 gs\n");
     }
@@ -167,6 +172,7 @@ pub fn add_annotation_to_bytes(bytes: &[u8], annot: &NewAnnotation) -> Result<Ve
                     n.height()
                 ),
                 Some(0.35),
+                true,
             );
             doc.add_object(Object::Dictionary(dictionary! {
                 "Type" => "Annot",
@@ -183,22 +189,25 @@ pub fn add_annotation_to_bytes(bytes: &[u8], annot: &NewAnnotation) -> Result<Ve
         } => {
             let n = rect_pt.normalized();
             let (r, g, b) = color_floats(*color_rgb);
+            // Place stroke cleanly below the text box bottom and blend with Multiply
+            // so glyphs and descenders are never clipped or erased by the line.
+            let line_y = n.bottom - 1.6;
+            let bbox = PdfRectPt::new(n.left - 1.0, n.bottom - 3.0, n.right + 1.0, n.top);
             let ap = make_ap_stream(
                 &mut doc,
-                n,
+                bbox,
                 format!(
-                    "q {r:.3} {g:.3} {b:.3} RG 1.4 w {:.2} {:.2} m {:.2} {:.2} l S Q\n",
+                    "q {r:.3} {g:.3} {b:.3} RG 1.15 w 1 J {:.2} {line_y:.2} m {:.2} {line_y:.2} l S Q\n",
                     n.left,
-                    n.bottom + 1.0,
                     n.right,
-                    n.bottom + 1.0
                 ),
-                None,
+                Some(0.95),
+                true,
             );
             doc.add_object(Object::Dictionary(dictionary! {
                 "Type" => "Annot",
                 "Subtype" => "Underline",
-                "Rect" => rect_array(n),
+                "Rect" => rect_array(bbox),
                 "QuadPoints" => quad_points(n),
                 "C" => color_array(*color_rgb),
                 "F" => 4,
@@ -219,6 +228,7 @@ pub fn add_annotation_to_bytes(bytes: &[u8], annot: &NewAnnotation) -> Result<Ve
                     n.left, n.right
                 ),
                 None,
+                false,
             );
             doc.add_object(Object::Dictionary(dictionary! {
                 "Type" => "Annot",
@@ -261,6 +271,7 @@ pub fn add_annotation_to_bytes(bytes: &[u8], annot: &NewAnnotation) -> Result<Ve
                     n.bottom + 7.5,
                 ),
                 None,
+                false,
             );
             doc.add_object(Object::Dictionary(dictionary! {
                 "Type" => "Annot",
@@ -294,6 +305,7 @@ pub fn add_annotation_to_bytes(bytes: &[u8], annot: &NewAnnotation) -> Result<Ve
                     n.height()
                 ),
                 None,
+                false,
             );
             doc.add_object(Object::Dictionary(dictionary! {
                 "Type" => "Annot",
@@ -351,6 +363,7 @@ pub fn add_annotation_to_bytes(bytes: &[u8], annot: &NewAnnotation) -> Result<Ve
                     right_wing.y
                 ),
                 None,
+                false,
             );
             doc.add_object(Object::Dictionary(dictionary! {
                 "Type" => "Annot",
@@ -373,12 +386,14 @@ pub fn add_annotation_to_bytes(bytes: &[u8], annot: &NewAnnotation) -> Result<Ve
             strokes_pt,
             color_rgb,
             stroke_width_pt,
+            opacity,
             ..
         } => {
             if strokes_pt.iter().all(Vec::is_empty) {
                 return Ok(bytes.to_vec());
             }
             let w = stroke_width_pt.max(0.5);
+            let op = opacity.clamp(0.05, 1.0);
             let (mut min_x, mut min_y, mut max_x, mut max_y) =
                 (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
             let mut ink_list = Vec::new();
@@ -403,18 +418,24 @@ pub fn add_annotation_to_bytes(bytes: &[u8], annot: &NewAnnotation) -> Result<Ve
                         ops.push_str(&format!("{:.2} {:.2} l ", pt.x, pt.y));
                     }
                 }
+                if stroke.len() == 1 {
+                    let pt = stroke[0];
+                    ops.push_str(&format!("{:.2} {:.2} l ", pt.x + 0.01, pt.y));
+                }
                 ops.push_str("S\n");
                 ink_list.push(Object::Array(coords));
             }
             ops.push_str("Q\n");
-            let bbox = PdfRectPt::new(min_x - w - 1.0, min_y - w - 1.0, max_x + w + 1.0, max_y + w + 1.0);
-            let ap = make_ap_stream(&mut doc, bbox, ops, None);
+            let bbox = PdfRectPt::new(min_x - w - 1.5, min_y - w - 1.5, max_x + w + 1.5, max_y + w + 1.5);
+            let alpha = (op < 0.995).then_some(op);
+            let ap = make_ap_stream(&mut doc, bbox, ops, alpha, false);
             doc.add_object(Object::Dictionary(dictionary! {
                 "Type" => "Annot",
                 "Subtype" => "Ink",
                 "Rect" => rect_array(bbox),
                 "InkList" => Object::Array(ink_list),
                 "C" => color_array(*color_rgb),
+                "CA" => Object::Real(op.into()),
                 "BS" => dictionary! { "W" => Object::Real(w.into()) },
                 "F" => 4,
                 "AP" => dictionary! { "N" => ap },
@@ -483,6 +504,7 @@ mod tests {
                 ]],
                 color_rgb: [30, 80, 160],
                 stroke_width_pt: 2.5,
+                opacity: 0.8,
             },
         ];
         for a in &annots {
@@ -490,12 +512,25 @@ mod tests {
         }
         let doc = Document::load_mem(&bytes).unwrap_or_else(|e| panic!("{e}"));
         let p0 = *doc.get_pages().get(&1).unwrap_or(&(0, 0));
-        let count = doc
+        let annots_arr = doc
             .get_dictionary(p0)
             .and_then(|d| d.get(b"Annots"))
             .and_then(Object::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
-        assert_eq!(count, 7);
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(annots_arr.len(), 7);
+
+        // Verify underline sits strictly below original text bottom (680.0) so glyphs aren't clipped.
+        let ul_id = annots_arr[1].as_reference().unwrap_or_else(|e| panic!("{e}"));
+        let ul_rect = doc
+            .get_dictionary(ul_id)
+            .and_then(|d| d.get(b"Rect"))
+            .and_then(Object::as_array)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let ul_bottom = match ul_rect[1] {
+            Object::Real(v) => v,
+            Object::Integer(v) => v as f64,
+            _ => 999.0,
+        };
+        assert!(ul_bottom < 678.0, "underline bbox bottom ({ul_bottom}) must clear text baseline (680.0)");
     }
 }

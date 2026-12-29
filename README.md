@@ -23,8 +23,8 @@
 
 ## Installation (Windows x64)
 Download the latest release from [GitHub Releases](https://github.com/Maxdack258/RE-PDF/releases):
-- **Installer:** `RE-PDF-Setup-0.5.0-x64.exe` (includes optional `.pdf` *Open With* registration and desktop shortcut)
-- **Portable:** `RE-PDF-0.5.0-windows-x64-portable.zip` (extract and run `re-pdf.exe`)
+- **Installer:** `RE-PDF-Setup-0.5.1-x64.exe` (includes optional `.pdf` *Open With* registration and desktop shortcut)
+- **Portable:** `RE-PDF-0.5.1-windows-x64-portable.zip` (extract and run `re-pdf.exe`)
 
 ## Building Locally (Windows)
 ```powershell

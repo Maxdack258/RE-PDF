@@ -48,6 +48,7 @@ pub enum Phase7Action {
     Refresh,
     ApplySecurity(SecuritySettings),
     RemoveSecurity(String),
+    SaveNow,
     ToggleLayer { id: (u32, u16), visible: bool },
     AddAttachmentPickFile,
     ExtractAttachmentPickDest(String),
@@ -69,6 +70,7 @@ pub struct Phase7UiState {
     pub signatures: Vec<DigitalSignatureInfo>,
     pub sec_user_pw: String,
     pub sec_owner_pw: String,
+    pub sec_show_passwords: bool,
     pub sec_mode: EncryptionMode,
     pub sec_can_print: bool,
     pub sec_can_modify: bool,
@@ -98,6 +100,7 @@ impl Default for Phase7UiState {
             signatures: Vec::new(),
             sec_user_pw: String::new(),
             sec_owner_pw: String::new(),
+            sec_show_passwords: false,
             sec_mode: EncryptionMode::Aes256,
             sec_can_print: true,
             sec_can_modify: true,
@@ -237,18 +240,19 @@ pub fn render_phase7_modal(
                             ui.label("User password (to open):");
                             ui.add(
                                 egui::TextEdit::singleline(&mut state.sec_user_pw)
-                                    .password(true)
+                                    .password(!state.sec_show_passwords)
                                     .desired_width(220.0),
                             );
                             ui.end_row();
                             ui.label("Owner password (permissions):");
                             ui.add(
                                 egui::TextEdit::singleline(&mut state.sec_owner_pw)
-                                    .password(true)
+                                    .password(!state.sec_show_passwords)
                                     .desired_width(220.0),
                             );
                             ui.end_row();
                         });
+                        ui.checkbox(&mut state.sec_show_passwords, "Show passwords");
                         ui.add_space(6.0);
                         ui.label(RichText::new("Permissions").small().strong().color(p.text_muted));
                         ui.horizontal_wrapped(|ui| {
@@ -260,27 +264,38 @@ pub fn render_phase7_modal(
                             ui.checkbox(&mut state.sec_can_assemble, "Assemble pages");
                         });
                         ui.add_space(8.0);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Apply Password & Encrypt").color(Color32::WHITE),
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Apply Password & Encrypt").color(Color32::WHITE),
+                                    )
+                                    .fill(p.accent_primary),
                                 )
-                                .fill(p.accent_primary),
-                            )
-                            .clicked()
-                        {
-                            action = Some(Phase7Action::ApplySecurity(SecuritySettings {
-                                user_password: state.sec_user_pw.clone(),
-                                owner_password: state.sec_owner_pw.clone(),
-                                mode: state.sec_mode,
-                                can_print: state.sec_can_print,
-                                can_modify: state.sec_can_modify,
-                                can_copy: state.sec_can_copy,
-                                can_annotate: state.sec_can_annotate,
-                                can_fill_forms: state.sec_can_fill_forms,
-                                can_assemble: state.sec_can_assemble,
-                            }));
-                        }
+                                .clicked()
+                            {
+                                action = Some(Phase7Action::ApplySecurity(SecuritySettings {
+                                    user_password: state.sec_user_pw.clone(),
+                                    owner_password: state.sec_owner_pw.clone(),
+                                    mode: state.sec_mode,
+                                    can_print: state.sec_can_print,
+                                    can_modify: state.sec_can_modify,
+                                    can_copy: state.sec_can_copy,
+                                    can_annotate: state.sec_can_annotate,
+                                    can_fill_forms: state.sec_can_fill_forms,
+                                    can_assemble: state.sec_can_assemble,
+                                }));
+                            }
+                            if s.is_encrypted && ui.button("Save Locked PDF (Ctrl+S)").clicked() {
+                                action = Some(Phase7Action::SaveNow);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Tip: Apply password protection as your final edit, then click Save or Save As to write the encrypted PDF to disk.")
+                                .small()
+                                .color(p.text_muted),
+                        );
 
                         if s.is_encrypted {
                             ui.add_space(12.0);

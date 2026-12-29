@@ -59,24 +59,35 @@ where
         reason: format!("Stage 2 lopdf validation failed: {err}"),
     })?;
 
-    if let Some(ref mutation) = options.metadata_mutation {
-        apply_metadata_to_doc(&mut doc, mutation)?;
-    }
+    let final_bytes = if doc.is_encrypted()
+        && options.metadata_mutation.is_none()
+        && !options.optimize
+        && !options.compress
+    {
+        // Preserve already-encrypted V4/V5 streams verbatim so lopdf re-serialization
+        // never corrupts active AES-256 / AES-128 crypt filters on save.
+        stage1_bytes.to_vec()
+    } else {
+        if let Some(ref mutation) = options.metadata_mutation {
+            apply_metadata_to_doc(&mut doc, mutation)?;
+        }
 
-    if options.optimize {
-        doc.prune_objects();
-        doc.renumber_objects();
-        doc.compress();
-    } else if options.compress {
-        doc.compress();
-    }
+        if options.optimize {
+            doc.prune_objects();
+            doc.renumber_objects();
+            doc.compress();
+        } else if options.compress {
+            doc.compress();
+        }
 
-    let mut final_bytes = Vec::with_capacity(stage1_bytes.len());
-    doc.save_to(&mut final_bytes)
-        .map_err(|err| CoreError::DocumentSave {
-            path: target_path.to_path_buf(),
-            reason: format!("Stage 2 lopdf serialization failed: {err}"),
-        })?;
+        let mut buf = Vec::with_capacity(stage1_bytes.len());
+        doc.save_to(&mut buf)
+            .map_err(|err| CoreError::DocumentSave {
+                path: target_path.to_path_buf(),
+                reason: format!("Stage 2 lopdf serialization failed: {err}"),
+            })?;
+        buf
+    };
 
     if !final_bytes.starts_with(b"%PDF-") || final_bytes.len() < 32 {
         return Err(CoreError::DocumentSave {
@@ -253,5 +264,25 @@ mod tests {
             audit_privacy_risks(&read_metadata_from_doc(&stripped)).level,
             PrivacyRiskLevel::Clean
         );
+    }
+
+    #[test]
+    fn stage2_preserves_aes256_encryption_intact() {
+        use crate::security::{EncryptionMode, SecuritySettings, apply_security_settings, inspect_security, remove_security};
+        let src = generate_standard_sample_pdf().unwrap_or_else(|e| panic!("{e}"));
+        let settings = SecuritySettings {
+            user_password: "secret".to_string(),
+            owner_password: "owner".to_string(),
+            mode: EncryptionMode::Aes256,
+            ..SecuritySettings::default()
+        };
+        let locked = apply_security_settings(&src, None, &settings).unwrap_or_else(|e| panic!("{e}"));
+        let dest = std::env::temp_dir().join(format!("repdf_enc_save_{}.pdf", std::process::id()));
+        assert!(commit_stage2_atomic(&locked, &dest, &Stage2SaveOptions::default(), || {}).is_ok());
+        let saved = fs::read(&dest).unwrap_or_else(|e| panic!("{e}"));
+        let _ = fs::remove_file(&dest);
+        assert!(inspect_security(&saved).is_encrypted);
+        assert!(remove_security(&saved, "wrong").is_err());
+        assert!(remove_security(&saved, "secret").is_ok());
     }
 }

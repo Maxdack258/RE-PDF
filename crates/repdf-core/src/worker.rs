@@ -1341,14 +1341,10 @@ impl<'a> SessionState<'a> {
             return Err("Stale document generation".to_string());
         }
 
-        let raw_source = if self.active_password.is_none() {
-            if let Some(ref bytes) = self.source_bytes {
-                Some(bytes.clone())
-            } else if let Some(ref path) = self.active_path {
-                std::fs::read(path).ok()
-            } else {
-                None
-            }
+        let raw_source = if let Some(ref bytes) = self.source_bytes {
+            Some(bytes.clone())
+        } else if let Some(ref path) = self.active_path {
+            std::fs::read(path).ok()
         } else {
             None
         };
@@ -1359,7 +1355,8 @@ impl<'a> SessionState<'a> {
             return Ok(bytes);
         }
 
-        if let Some(ref raw_bytes) = raw_source
+        if self.active_password.is_none()
+            && let Some(ref raw_bytes) = raw_source
             && let Some(patches) = self.build_stream_patches()
             && let Ok(outcome) = apply_stream_patches(raw_bytes, &patches)
         {

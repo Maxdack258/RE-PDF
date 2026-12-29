@@ -1653,6 +1653,9 @@ impl RePdfApp {
                     password,
                 });
             }
+            Phase7Action::SaveNow => {
+                self.save_document(false);
+            }
             Phase7Action::ToggleLayer { id, visible } => {
                 let _ = worker.send(WorkerCommand::ToggleLayer {
                     generation,
@@ -2761,7 +2764,17 @@ impl RePdfApp {
     ) {
         let color_rgb = self.phase5_ui.annot_color;
         let stroke_pt = self.phase5_ui.annot_stroke_pt;
-        let preview_col = Color32::from_rgb(color_rgb[0], color_rgb[1], color_rgb[2]);
+        let ink_opacity = self.phase5_ui.annot_opacity.clamp(0.10, 1.0);
+        let preview_col = Color32::from_rgba_unmultiplied(
+            color_rgb[0],
+            color_rgb[1],
+            color_rgb[2],
+            if self.phase5_ui.annot_tool == AnnotTool::Ink {
+                (ink_opacity * 255.0).round() as u8
+            } else {
+                255
+            },
+        );
 
         if let Some(mut drag) = self.phase5_drag.take() {
             let drag_page = match &drag {
@@ -2782,7 +2795,7 @@ impl RePdfApp {
                     Phase5Drag::AnnotInk { points_pdf, .. } => {
                         let append = points_pdf
                             .last()
-                            .is_none_or(|prev| (prev.x - ptr_pdf.x).hypot(prev.y - ptr_pdf.y) >= 1.5);
+                            .is_none_or(|prev| (prev.x - ptr_pdf.x).hypot(prev.y - ptr_pdf.y) >= 0.6);
                         if append {
                             points_pdf.push(ptr_pdf);
                         }
@@ -2829,23 +2842,41 @@ impl RePdfApp {
                                         96,
                                     ),
                                 );
+                                painter.rect_stroke(
+                                    er,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(1.5, preview_col),
+                                    StrokeKind::Inside,
+                                );
+                            } else if *tool == AnnotTool::Underline {
+                                let y = er.bottom() + 1.6 * xform.scale();
+                                painter.line_segment(
+                                    [Pos2::new(er.left(), y), Pos2::new(er.right(), y)],
+                                    Stroke::new((1.3 * xform.scale()).max(1.5), preview_col),
+                                );
+                            } else {
+                                painter.rect_stroke(
+                                    er,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(1.5, preview_col),
+                                    StrokeKind::Inside,
+                                );
                             }
-                            painter.rect_stroke(
-                                er,
-                                CornerRadius::ZERO,
-                                Stroke::new(1.5, preview_col),
-                                StrokeKind::Inside,
-                            );
                         }
                     }
                     Phase5Drag::AnnotInk { points_pdf, .. } => {
+                        let sw = (stroke_pt * xform.scale()).max(1.2);
                         for pair in points_pdf.windows(2) {
                             let a = xform.pdf_to_screen(pair[0]);
                             let b = xform.pdf_to_screen(pair[1]);
-                            painter.line_segment(
-                                [Pos2::new(a.x, a.y), Pos2::new(b.x, b.y)],
-                                Stroke::new((stroke_pt * xform.scale()).max(1.5), preview_col),
-                            );
+                            let pa = Pos2::new(a.x, a.y);
+                            let pb = Pos2::new(b.x, b.y);
+                            painter.line_segment([pa, pb], Stroke::new(sw, preview_col));
+                            painter.circle_filled(pb, sw * 0.5, preview_col);
+                        }
+                        if points_pdf.len() == 1 {
+                            let a = xform.pdf_to_screen(points_pdf[0]);
+                            painter.circle_filled(Pos2::new(a.x, a.y), sw * 0.5, preview_col);
                         }
                     }
                     Phase5Drag::RedactRect {
@@ -2886,6 +2917,24 @@ impl RePdfApp {
                 self.phase5_drag = Some(drag);
             }
             return;
+        }
+
+        // Subtle live brush preview ring when hovering a page in Free Draw mode.
+        if self.active_mode == AppMode::Annotate
+            && self.phase5_ui.annot_tool == AnnotTool::Ink
+            && let Some(pos) = pointer_pos
+        {
+            for (&page_idx, &srect) in visible_page_rects {
+                if pos.x >= srect.min_x && pos.x <= srect.max_x && pos.y >= srect.min_y && pos.y <= srect.max_y
+                    && let Some(page) = doc.pages.get(page_idx)
+                {
+                    let xform = PageCoordinateTransform::new(page.crop_box, page.rotation_degrees, srect);
+                    let radius = (stroke_pt * xform.scale() * 0.5).max(2.5);
+                    ui.painter().circle_filled(pos, radius, preview_col);
+                    ui.painter().circle_stroke(pos, radius, Stroke::new(1.0, p.text_ink));
+                    break;
+                }
+            }
         }
 
         if pressed && let Some(pos) = pointer_pos {
@@ -2970,18 +3019,19 @@ impl RePdfApp {
                 page_index,
                 points_pdf,
             } => {
-                if points_pdf.len() < 2 {
+                if points_pdf.is_empty() {
                     return;
                 }
                 if let Some(worker) = self.worker.as_ref() {
                     let _ = worker.send(WorkerCommand::AddAnnotation {
                         generation: self.doc_generation,
-                        label: "Ink Stroke".to_string(),
+                        label: "Free Draw".to_string(),
                         annotation: NewAnnotation::Ink {
                             page_index,
                             strokes_pt: vec![points_pdf],
                             color_rgb,
                             stroke_width_pt,
+                            opacity: self.phase5_ui.annot_opacity.clamp(0.10, 1.0),
                         },
                     });
                 }
@@ -3886,8 +3936,27 @@ impl RePdfApp {
                     theme::ribbon_divider(ui, p);
 
                     if ui
-                        .add_enabled(has_doc, egui::Button::new("Protect"))
-                        .on_hover_text("Security (AES-256), Layers, Attachments, Signatures & Batch Redact")
+                        .add_enabled(
+                            has_doc,
+                            theme::mode_button(
+                                p,
+                                "Draw",
+                                self.active_mode == AppMode::Annotate
+                                    && self.phase5_ui.annot_tool == AnnotTool::Ink,
+                            ),
+                        )
+                        .on_hover_text("Freehand draw anywhere on the page with any color, width & opacity")
+                        .clicked()
+                    {
+                        self.active_mode = AppMode::Annotate;
+                        self.phase5_ui.annot_tool = AnnotTool::Ink;
+                        self.inspector_open = true;
+                        self.inspector_pinned = true;
+                    }
+
+                    if ui
+                        .add_enabled(has_doc, egui::Button::new("Lock / Protect"))
+                        .on_hover_text("Password-protect PDF (AES-256), permissions, layers, attachments, signatures & batch redact")
                         .clicked()
                     {
                         self.open_phase7_modal(Phase7ModalTab::Security);
@@ -4059,14 +4128,24 @@ impl RePdfApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("THUMBNAIL SIZE").small().color(p.text_muted));
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_sized(
-                            [60.0, 14.0],
-                            egui::Slider::new(&mut self.pages_ui.rail_thumb_scale, 0.5..=1.5)
-                                .show_value(false),
-                        )
-                        .on_hover_text("Thumbnail size (50%–150%)");
+                        ui.label(
+                            RichText::new(format!("{:.0}%", self.pages_ui.rail_thumb_scale * 100.0))
+                                .small()
+                                .color(p.text_muted),
+                        );
                     });
                 });
+                ui.add_space(2.0);
+                {
+                    let prev_sw = ui.spacing().slider_width;
+                    ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(60.0);
+                    ui.add(
+                        egui::Slider::new(&mut self.pages_ui.rail_thumb_scale, 0.5..=1.5)
+                            .show_value(false),
+                    )
+                    .on_hover_text("Thumbnail size (50%–150%)");
+                    ui.spacing_mut().slider_width = prev_sw;
+                }
                 ui.add_space(4.0);
 
                 let Some(doc) = self.document.clone() else {

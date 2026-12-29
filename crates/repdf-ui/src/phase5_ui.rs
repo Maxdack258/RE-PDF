@@ -47,7 +47,7 @@ impl AnnotTool {
             Self::StickyNote => "Note",
             Self::Rectangle => "Rect",
             Self::Arrow => "Arrow",
-            Self::Ink => "Ink",
+            Self::Ink => "Free Draw",
         }
     }
 }
@@ -58,6 +58,7 @@ pub struct Phase5UiState {
     pub annot_tool: AnnotTool,
     pub annot_color: [u8; 3],
     pub annot_stroke_pt: f32,
+    pub annot_opacity: f32,
     pub sticky_note_draft: String,
 
     // Redaction queue
@@ -94,6 +95,7 @@ impl Default for Phase5UiState {
             annot_tool: AnnotTool::Highlight,
             annot_color: [245, 204, 66],
             annot_stroke_pt: 2.0,
+            annot_opacity: 1.0,
             sticky_note_draft: "Review note".to_string(),
             pending_redactions: Vec::new(),
             redact_fill_rgb: [0, 0, 0],
@@ -152,12 +154,16 @@ pub enum Phase5Action {
 }
 
 const ANNOT_SWATCHES: &[[u8; 3]] = &[
-    [245, 204, 66],
-    [193, 95, 60],
-    [198, 56, 56],
-    [52, 134, 92],
-    [42, 108, 184],
-    [32, 32, 35],
+    [24, 24, 28],   // Black
+    [214, 48, 49],  // Red
+    [230, 108, 44], // Orange
+    [245, 204, 66], // Yellow
+    [46, 160, 67],  // Green
+    [22, 160, 150], // Teal
+    [36, 108, 212], // Blue
+    [130, 80, 223], // Purple
+    [219, 68, 138], // Pink
+    [255, 255, 255],// White
 ];
 
 /// Renders the `ANNOTATE` inspector controls.
@@ -186,7 +192,8 @@ pub fn render_annotate_inspector(
     });
 
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
         ui.label(RichText::new("Color").small().color(p.text_muted));
         let mut srgb = state.annot_color;
         if ui.color_edit_button_srgb(&mut srgb).changed() {
@@ -218,9 +225,17 @@ pub fn render_annotate_inspector(
     if matches!(state.annot_tool, AnnotTool::Rectangle | AnnotTool::Arrow | AnnotTool::Ink) {
         ui.add_space(4.0);
         ui.add(
-            egui::Slider::new(&mut state.annot_stroke_pt, 0.75..=8.0)
+            egui::Slider::new(&mut state.annot_stroke_pt, 0.5..=24.0)
                 .text("Width")
                 .suffix(" pt"),
+        );
+    }
+    if state.annot_tool == AnnotTool::Ink {
+        ui.add_space(2.0);
+        ui.add(
+            egui::Slider::new(&mut state.annot_opacity, 0.10..=1.0)
+                .text("Opacity")
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
         );
     }
     if state.annot_tool == AnnotTool::StickyNote {
