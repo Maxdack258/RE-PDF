@@ -133,6 +133,10 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: "tools.links", label: "Links: Edit Hyperlinks", category: "Polish", shortcut: "" },
     PaletteCommand { id: "tools.compare", label: "Compare: Diff Against Another PDF", category: "Polish", shortcut: "" },
     PaletteCommand { id: "tools.stamps", label: "Review: Stamps, Comments & XFDF", category: "Polish", shortcut: "" },
+    PaletteCommand { id: "tools.form_author", label: "Forms: Author Fields, Clear & Recalculate", category: "Tools", shortcut: "" },
+    PaletteCommand { id: "tools.ocr_verify", label: "OCR: Pre-process, Multi-Page Scan & Verify", category: "Tools", shortcut: "" },
+    PaletteCommand { id: "tools.create_export", label: "Create / Export PDF (Images, TXT, HTML, RTF, DOCX)", category: "File", shortcut: "" },
+    PaletteCommand { id: "tools.space_audit", label: "Audit: Space Usage, Image Optimizer & PDF/A-2b", category: "Tools", shortcut: "" },
 ];
 
 /// Filters palette commands by case-insensitive substring match against label, category, or id.

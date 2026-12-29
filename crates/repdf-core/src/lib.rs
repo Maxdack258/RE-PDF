@@ -6,15 +6,18 @@
 
 pub mod annotations;
 pub mod attachments;
+pub mod audit;
 pub mod batch_redact;
 pub mod cache;
 pub mod compare;
+pub mod convert;
 pub mod coords;
 pub mod digisig;
 pub mod document;
 pub mod error;
 pub mod fixtures;
 pub mod fonts;
+pub mod form_author;
 pub mod forms;
 pub mod history;
 pub mod layers;
@@ -22,6 +25,7 @@ pub mod links;
 pub mod metadata;
 pub mod navigation;
 pub mod ocr;
+pub mod ocr_enhance;
 pub mod pages;
 pub mod pdfium_loader;
 pub mod polish;
@@ -39,12 +43,20 @@ pub use annotations::{NewAnnotation, add_annotation_to_bytes};
 pub use attachments::{
     AttachmentInfo, add_attachment, delete_attachment, extract_attachment, list_attachments,
 };
+pub use audit::{
+    OptimizeOptions, PdfACheckItem, SpaceAuditCategory, SpaceAuditReport, audit_pdf_space,
+    optimize_pdf_advanced, validate_pdfa_2b,
+};
 pub use batch_redact::{
     RedactPatternKind, RedactionVerificationReport, find_sensitive_terms, verify_terms_absent,
 };
 pub use cache::{ByteBoundedLruCache, DEFAULT_PAGE_CACHE_BYTES, DEFAULT_THUMB_CACHE_BYTES};
 pub use compare::{
     CompareReport, PageTextDiff, compare_pdf_text, compute_visual_diff_percent,
+};
+pub use convert::{
+    create_pdf_from_images, create_pdf_from_text, export_docx, export_html, export_pages_text,
+    export_plain_text, export_rgba_image, export_rtf,
 };
 pub use coords::{
     AffineMatrix, HandleKind, PageCoordinateTransform, PdfRectPt, Point2D, ScreenRect, SnapGuide,
@@ -67,6 +79,10 @@ pub use forms::{
     FormFieldInfo, FormFieldKind, FormFieldUpdate, apply_form_values, flatten_acroforms,
     inspect_form_fields,
 };
+pub use form_author::{
+    AuthoredFieldMeta, NewFormFieldSpec, add_form_field, clear_form_values, delete_form_field,
+    eval_calc_formula, inspect_authored_field_meta, recalculate_form_fields, update_form_field,
+};
 pub use history::{Command, DocumentCommand, HistoryStack};
 pub use layers::{LayerInfo, inspect_layers, set_layer_visibility};
 pub use links::{LinkInfo, LinkTarget, add_link, delete_link, list_links};
@@ -83,6 +99,10 @@ pub use navigation::{
     resolve_page_labels, save_recovery_snapshot,
 };
 pub use ocr::{OcrWordResult, embed_invisible_ocr_layer, run_windows_ocr_rgba};
+pub use ocr_enhance::{
+    OcrPreprocessOptions, OcrVerifyWord, estimate_skew_angle_deg, preprocess_rgba_for_ocr,
+    score_ocr_word_confidence,
+};
 pub use pages::{
     CropMarginsPt, PageOperation, apply_page_operation, delete_pages, duplicate_pages,
     extract_pages, insert_blank_page, merge_pdfs, parse_page_ranges, reorder_pages,

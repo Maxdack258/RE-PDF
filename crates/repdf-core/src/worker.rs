@@ -13,10 +13,18 @@ use crate::annotations::{NewAnnotation, add_annotation_to_bytes};
 use crate::attachments::{
     AttachmentInfo, add_attachment, delete_attachment, extract_attachment, list_attachments,
 };
+use crate::audit::{
+    OptimizeOptions, PdfACheckItem, SpaceAuditReport, audit_pdf_space, optimize_pdf_advanced,
+    validate_pdfa_2b,
+};
 use crate::batch_redact::{
     RedactPatternKind, RedactionVerificationReport, find_sensitive_terms, verify_terms_absent,
 };
 use crate::compare::{CompareReport, compare_pdf_text, compute_visual_diff_percent};
+use crate::convert::{
+    create_pdf_from_images, create_pdf_from_text, export_docx, export_html, export_plain_text,
+    export_rgba_image, export_rtf,
+};
 use crate::coords::{AffineMatrix, PdfRectPt, Point2D};
 use crate::digisig::{DigitalSignatureInfo, inspect_digital_signatures};
 use crate::document::{
@@ -27,6 +35,10 @@ use crate::fonts::{
     ResolvedFont, Std14Fallback, SystemFontCatalog, check_font_bytes_glyph_coverage,
     parse_subset_font_name_with_family,
 };
+use crate::form_author::{
+    AuthoredFieldMeta, NewFormFieldSpec, add_form_field, clear_form_values, delete_form_field,
+    inspect_authored_field_meta, recalculate_form_fields, update_form_field,
+};
 use crate::forms::{
     FormFieldInfo, FormFieldUpdate, apply_form_values, flatten_acroforms, inspect_form_fields,
 };
@@ -36,7 +48,8 @@ use crate::metadata::{MetadataDocument, MetadataMutation, read_metadata_from_byt
 use crate::navigation::{
     BookmarkNode, SearchHit, extract_bookmarks, make_search_snippet, resolve_page_labels,
 };
-use crate::ocr::{embed_invisible_ocr_layer, run_windows_ocr_rgba};
+use crate::ocr::{OcrWordResult, embed_invisible_ocr_layer, run_windows_ocr_rgba};
+use crate::ocr_enhance::{OcrPreprocessOptions, OcrVerifyWord, preprocess_rgba_for_ocr};
 use crate::pages::{PageOperation, apply_page_operation, extract_pages};
 use crate::pdfium_loader::{PdfiumSearchConfig, load_pdfium};
 use crate::polish::{
@@ -371,6 +384,64 @@ pub enum WorkerCommand {
         settings: PrintSettings,
         export_only_path: Option<PathBuf>,
     },
+    InspectPhase9 {
+        generation: u64,
+    },
+    AddFormField {
+        generation: u64,
+        spec: NewFormFieldSpec,
+    },
+    UpdateFormField {
+        generation: u64,
+        name: String,
+        new_rect_pt: Option<PdfRectPt>,
+        tooltip: Option<String>,
+        calc_formula: Option<String>,
+        options: Option<Vec<String>>,
+        read_only: Option<bool>,
+    },
+    DeleteFormField {
+        generation: u64,
+        name: String,
+    },
+    ClearFormFields {
+        generation: u64,
+    },
+    RecalculateFormFields {
+        generation: u64,
+    },
+    RunOcrPreview {
+        generation: u64,
+        page_indices: Vec<usize>,
+        preprocess: OcrPreprocessOptions,
+    },
+    CommitVerifiedOcr {
+        generation: u64,
+        words: Vec<OcrVerifyWord>,
+    },
+    CreatePdfFromImages {
+        generation: u64,
+        paths: Vec<PathBuf>,
+        name: String,
+    },
+    CreatePdfFromText {
+        generation: u64,
+        title: String,
+        text: String,
+    },
+    ExportDocumentAs {
+        generation: u64,
+        format: String,
+        target_path: PathBuf,
+        page_index: usize,
+    },
+    RunSpaceAudit {
+        generation: u64,
+    },
+    ApplyAdvancedOptimize {
+        generation: u64,
+        opts: OptimizeOptions,
+    },
     Shutdown,
 }
 
@@ -562,6 +633,31 @@ pub enum WorkerEvent {
         generation: u64,
         path: PathBuf,
         sent_to_printer: bool,
+    },
+    Phase9FormsInspected {
+        generation: u64,
+        fields: Vec<FormFieldInfo>,
+        meta: Vec<AuthoredFieldMeta>,
+    },
+    OcrPreviewReady {
+        generation: u64,
+        words: Vec<OcrVerifyWord>,
+        detected_skews: Vec<(usize, f32)>,
+    },
+    ExportCompleted {
+        generation: u64,
+        path: PathBuf,
+        format: String,
+    },
+    SpaceAuditReady {
+        generation: u64,
+        audit: SpaceAuditReport,
+        pdfa_checks: Vec<PdfACheckItem>,
+    },
+    AdvancedOptimizeCompleted {
+        generation: u64,
+        before_bytes: u64,
+        after_bytes: u64,
     },
     OperationFailed {
         generation: u64,
@@ -4240,8 +4336,368 @@ impl<'a> SessionState<'a> {
                     Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
                 }
             }
+            WorkerCommand::InspectPhase9 { generation } => {
+                if let Ok(bytes) = self.snapshot_document_bytes(generation) {
+                    let fields = inspect_form_fields(&bytes).unwrap_or_default();
+                    let meta = inspect_authored_field_meta(&bytes);
+                    self.emit(WorkerEvent::Phase9FormsInspected {
+                        generation,
+                        fields,
+                        meta,
+                    });
+                }
+            }
+            WorkerCommand::AddFormField { generation, spec } => {
+                self.run_phase9_form_mutation(generation, &format!("Add Field `{}`", spec.name), |b| {
+                    add_form_field(b, &spec).map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::UpdateFormField {
+                generation,
+                name,
+                new_rect_pt,
+                tooltip,
+                calc_formula,
+                options,
+                read_only,
+            } => {
+                self.run_phase9_form_mutation(generation, &format!("Edit Field `{name}`"), |b| {
+                    update_form_field(
+                        b,
+                        &name,
+                        new_rect_pt,
+                        tooltip.as_deref(),
+                        calc_formula.as_deref(),
+                        options.as_deref(),
+                        read_only,
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::DeleteFormField { generation, name } => {
+                self.run_phase9_form_mutation(generation, &format!("Delete Field `{name}`"), |b| {
+                    delete_form_field(b, &name).map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::ClearFormFields { generation } => {
+                self.run_phase9_form_mutation(generation, "Clear Form", |b| {
+                    clear_form_values(b).map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::RecalculateFormFields { generation } => {
+                self.run_phase9_form_mutation(generation, "Recalculate Form", |b| {
+                    recalculate_form_fields(b)
+                        .map(|(out, _)| out)
+                        .map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::RunOcrPreview {
+                generation,
+                page_indices,
+                preprocess,
+            } => {
+                let mut words_out = Vec::new();
+                let mut skews = Vec::new();
+                let res: Result<(), String> = (|| {
+                    let Some((doc_gen, doc)) = self.active_doc.as_ref() else {
+                        return Err("No active document.".to_string());
+                    };
+                    if *doc_gen != generation {
+                        return Ok(());
+                    }
+                    for page_index in page_indices {
+                        let Ok(pidx) = i32::try_from(page_index) else {
+                            continue;
+                        };
+                        let Ok(page) = doc.pages().get(pidx) else {
+                            continue;
+                        };
+                        let (crop_box, _) = read_page_crop_and_rotation(&page);
+                        let w_px = (crop_box.width() * 2.0).clamp(400.0, 1800.0) as u32;
+                        let h_px = (crop_box.height() * 2.0).clamp(400.0, 2400.0) as u32;
+                        let task = RenderTask {
+                            generation,
+                            page_index,
+                            width_px: w_px,
+                            height_px: h_px,
+                            kind: RenderKind::Page,
+                            render_id: 0,
+                        };
+                        let raw_rgba = render_page_handle(&page, &task)?;
+                        let Some(img) = RgbaImage::from_raw(w_px, h_px, raw_rgba) else {
+                            continue;
+                        };
+                        let (clean, skew) = preprocess_rgba_for_ocr(&img, &preprocess);
+                        skews.push((page_index, skew));
+                        let (cw, ch) = clean.dimensions();
+                        let found = run_windows_ocr_rgba(clean.as_raw(), cw, ch, crop_box)
+                            .map_err(|e| e.to_string())?;
+                        for w in found {
+                            words_out.push(OcrVerifyWord::from_ocr_result(page_index, w));
+                        }
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => self.emit(WorkerEvent::OcrPreviewReady {
+                        generation,
+                        words: words_out,
+                        detected_skews: skews,
+                    }),
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::CommitVerifiedOcr { generation, words } => {
+                let mut by_page: HashMap<usize, Vec<OcrWordResult>> = HashMap::new();
+                for w in words {
+                    if w.accepted && !w.text.trim().is_empty() {
+                        by_page
+                            .entry(w.page_index)
+                            .or_default()
+                            .push(w.into_ocr_result());
+                    }
+                }
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                let mut current = before.clone();
+                let mut total_words = 0usize;
+                let pages_processed = by_page.len();
+                for (page_index, page_words) in by_page {
+                    total_words += page_words.len();
+                    match embed_invisible_ocr_layer(&current, page_index, &page_words) {
+                        Ok(next) => current = next,
+                        Err(e) => {
+                            self.emit(WorkerEvent::OperationFailed {
+                                generation,
+                                message: e.to_string(),
+                            });
+                            return true;
+                        }
+                    }
+                }
+                match self.reload_document_from_bytes(generation, current.clone()) {
+                    Ok(summary) => {
+                        self.emit(WorkerEvent::DocumentStructureUpdated {
+                            generation,
+                            summary,
+                            before_bytes: Arc::from(before),
+                            after_bytes: Arc::from(current),
+                            label: "Commit Verified OCR Layer".to_string(),
+                            record_history: true,
+                        });
+                        self.emit(WorkerEvent::OcrCompleted {
+                            generation,
+                            pages_processed,
+                            words_found: total_words,
+                        });
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::CreatePdfFromImages {
+                generation,
+                paths,
+                name,
+            } => match create_pdf_from_images(&paths) {
+                Ok(bytes) => {
+                    self.latest_generation = self.latest_generation.max(generation);
+                    self.pending_locked = None;
+                    self.open_bytes(generation, name, bytes, None);
+                }
+                Err(e) => self.emit(WorkerEvent::OperationFailed {
+                    generation,
+                    message: e.to_string(),
+                }),
+            },
+            WorkerCommand::CreatePdfFromText {
+                generation,
+                title,
+                text,
+            } => match create_pdf_from_text(&title, &text) {
+                Ok(bytes) => {
+                    self.latest_generation = self.latest_generation.max(generation);
+                    self.pending_locked = None;
+                    let name = if title.trim().is_empty() {
+                        "Untitled.pdf".to_string()
+                    } else {
+                        format!("{}.pdf", title.trim())
+                    };
+                    self.open_bytes(generation, name, bytes, None);
+                }
+                Err(e) => self.emit(WorkerEvent::OperationFailed {
+                    generation,
+                    message: e.to_string(),
+                }),
+            },
+            WorkerCommand::ExportDocumentAs {
+                generation,
+                format,
+                target_path,
+                page_index,
+            } => {
+                let res: Result<(), String> = match format.as_str() {
+                    "png" | "jpg" | "bmp" | "webp" => (|| {
+                        let Some((doc_gen, doc)) = self.active_doc.as_ref() else {
+                            return Err("No active document.".to_string());
+                        };
+                        if *doc_gen != generation {
+                            return Ok(());
+                        }
+                        let pidx = i32::try_from(page_index)
+                            .map_err(|_| "Invalid page index".to_string())?;
+                        let page = doc
+                            .pages()
+                            .get(pidx)
+                            .map_err(|e| format!("Page error: {e}"))?;
+                        let (cb, _) = read_page_crop_and_rotation(&page);
+                        let w_px = (cb.width() * 2.0).clamp(400.0, 2400.0) as u32;
+                        let h_px = (cb.height() * 2.0).clamp(400.0, 3200.0) as u32;
+                        let task = RenderTask {
+                            generation,
+                            page_index,
+                            width_px: w_px,
+                            height_px: h_px,
+                            kind: RenderKind::Page,
+                            render_id: 0,
+                        };
+                        let raw = render_page_handle(&page, &task)?;
+                        let img = RgbaImage::from_raw(w_px, h_px, raw)
+                            .ok_or_else(|| "Bitmap dimension mismatch".to_string())?;
+                        export_rgba_image(&img, &target_path).map_err(|e| e.to_string())
+                    })(),
+                    "txt" => self
+                        .snapshot_document_bytes(generation)
+                        .and_then(|b| export_plain_text(&b).map_err(|e| e.to_string()))
+                        .and_then(|s| std::fs::write(&target_path, s).map_err(|e| e.to_string())),
+                    "html" => {
+                        let title = self
+                            .active_path
+                            .as_ref()
+                            .and_then(|p| p.file_stem())
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "RE PDF Export".to_string());
+                        self.snapshot_document_bytes(generation)
+                            .and_then(|b| export_html(&b, &title).map_err(|e| e.to_string()))
+                            .and_then(|s| std::fs::write(&target_path, s).map_err(|e| e.to_string()))
+                    }
+                    "rtf" => self
+                        .snapshot_document_bytes(generation)
+                        .and_then(|b| export_rtf(&b).map_err(|e| e.to_string()))
+                        .and_then(|d| std::fs::write(&target_path, d).map_err(|e| e.to_string())),
+                    "docx" => self
+                        .snapshot_document_bytes(generation)
+                        .and_then(|b| export_docx(&b).map_err(|e| e.to_string()))
+                        .and_then(|d| std::fs::write(&target_path, d).map_err(|e| e.to_string())),
+                    other => Err(format!("Unsupported export format `{other}`")),
+                };
+                match res {
+                    Ok(()) => self.emit(WorkerEvent::ExportCompleted {
+                        generation,
+                        path: target_path,
+                        format,
+                    }),
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::RunSpaceAudit { generation } => {
+                let res = self.snapshot_document_bytes(generation).and_then(|b| {
+                    let audit = audit_pdf_space(&b).map_err(|e| e.to_string())?;
+                    let checks = validate_pdfa_2b(&b);
+                    Ok((audit, checks))
+                });
+                match res {
+                    Ok((audit, pdfa_checks)) => self.emit(WorkerEvent::SpaceAuditReady {
+                        generation,
+                        audit,
+                        pdfa_checks,
+                    }),
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::ApplyAdvancedOptimize { generation, opts } => {
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                match optimize_pdf_advanced(&before, &opts)
+                    .map_err(|e| e.to_string())
+                    .and_then(|(after, orig_len, new_len)| {
+                        self.reload_document_from_bytes(generation, after.clone())
+                            .map(|summary| (summary, after, orig_len, new_len))
+                    }) {
+                    Ok((summary, after, orig_len, new_len)) => {
+                        let audit = audit_pdf_space(&after).ok();
+                        let pdfa_checks = validate_pdfa_2b(&after);
+                        self.emit(WorkerEvent::DocumentStructureUpdated {
+                            generation,
+                            summary,
+                            before_bytes: Arc::from(before),
+                            after_bytes: Arc::from(after),
+                            label: "Optimize PDF".to_string(),
+                            record_history: true,
+                        });
+                        self.emit(WorkerEvent::AdvancedOptimizeCompleted {
+                            generation,
+                            before_bytes: orig_len,
+                            after_bytes: new_len,
+                        });
+                        if let Some(a) = audit {
+                            self.emit(WorkerEvent::SpaceAuditReady {
+                                generation,
+                                audit: a,
+                                pdfa_checks,
+                            });
+                        }
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
         }
         true
+    }
+
+    fn run_phase9_form_mutation<F>(&mut self, generation: u64, label: &str, f: F)
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    {
+        let before = match self.snapshot_document_bytes(generation) {
+            Ok(b) => b,
+            Err(message) => {
+                self.emit(WorkerEvent::OperationFailed { generation, message });
+                return;
+            }
+        };
+        match f(&before).and_then(|after| {
+            self.reload_document_from_bytes(generation, after.clone())
+                .map(|summary| (summary, after))
+        }) {
+            Ok((summary, after)) => {
+                let fields = inspect_form_fields(&after).unwrap_or_default();
+                let meta = inspect_authored_field_meta(&after);
+                self.emit(WorkerEvent::DocumentStructureUpdated {
+                    generation,
+                    summary,
+                    before_bytes: Arc::from(before),
+                    after_bytes: Arc::from(after),
+                    label: label.to_string(),
+                    record_history: true,
+                });
+                self.emit(WorkerEvent::Phase9FormsInspected {
+                    generation,
+                    fields,
+                    meta,
+                });
+            }
+            Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+        }
     }
 
     fn run_phase8_mutation<F>(&mut self, generation: u64, label: &str, f: F)

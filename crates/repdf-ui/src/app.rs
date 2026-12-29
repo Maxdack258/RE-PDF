@@ -16,6 +16,7 @@ use crate::phase6_ui::{
 };
 use crate::phase7_ui::{Phase7Action, Phase7ModalTab, Phase7UiState, render_phase7_modal};
 use crate::phase8_ui::{Phase8Action, Phase8ModalTab, Phase8UiState, render_phase8_modal};
+use crate::phase9_ui::{Phase9Action, Phase9ModalTab, Phase9UiState, render_phase9_modal};
 use crate::text_ui::{
     ActiveTextEdit, TextEditAction, TextEditorState, render_inline_text_editor,
     render_text_inspector_section,
@@ -228,6 +229,7 @@ pub struct RePdfApp {
     phase6_ui: Phase6UiState,
     phase7_ui: Phase7UiState,
     phase8_ui: Phase8UiState,
+    phase9_ui: Phase9UiState,
     force_close_window: bool,
     opening_for_existing_tab: bool,
     last_canvas_viewport_rect: Rect,
@@ -315,6 +317,7 @@ impl RePdfApp {
             phase6_ui: Phase6UiState::default(),
             phase7_ui: Phase7UiState::default(),
             phase8_ui: Phase8UiState::default(),
+            phase9_ui: Phase9UiState::default(),
             force_close_window: false,
             opening_for_existing_tab: false,
             last_canvas_viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0)),
@@ -1107,6 +1110,73 @@ impl RePdfApp {
                     };
                     self.show_toast(ctx, msg);
                 }
+                WorkerEvent::Phase9FormsInspected {
+                    generation,
+                    fields,
+                    meta,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    self.phase9_ui.fields = fields;
+                    self.phase9_ui.field_meta = meta;
+                }
+                WorkerEvent::OcrPreviewReady {
+                    generation,
+                    words,
+                    detected_skews,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    let cnt = words.len();
+                    self.phase9_ui.ocr_running = false;
+                    self.phase9_ui.ocr_words = words;
+                    self.phase9_ui.ocr_detected_skews = detected_skews;
+                    self.show_toast(ctx, format!("OCR preview ready: {cnt} word(s) to verify"));
+                }
+                WorkerEvent::ExportCompleted {
+                    generation,
+                    path,
+                    format,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    self.show_toast(
+                        ctx,
+                        format!("Exported {} to {}", format.to_ascii_uppercase(), path.display()),
+                    );
+                }
+                WorkerEvent::SpaceAuditReady {
+                    generation,
+                    audit,
+                    pdfa_checks,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    self.phase9_ui.audit_report = Some(audit);
+                    self.phase9_ui.pdfa_checks = pdfa_checks;
+                }
+                WorkerEvent::AdvancedOptimizeCompleted {
+                    generation,
+                    before_bytes,
+                    after_bytes,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    self.phase9_ui.last_opt_summary = Some((before_bytes, after_bytes));
+                    self.show_toast(
+                        ctx,
+                        format!(
+                            "Optimized: {:.1} KB → {:.1} KB",
+                            before_bytes as f64 / 1024.0,
+                            after_bytes as f64 / 1024.0
+                        ),
+                    );
+                }
                 WorkerEvent::OperationFailed { generation, message } => {
                     if generation != self.doc_generation {
                         continue;
@@ -1114,6 +1184,7 @@ impl RePdfApp {
                     self.is_saving = false;
                     self.phase5_ui.ocr_running = false;
                     self.phase5_ui.forms_loading = false;
+                    self.phase9_ui.ocr_running = false;
                     self.error_banner = Some(message);
                 }
             }
@@ -1447,6 +1518,10 @@ impl RePdfApp {
             "tools.links" => self.open_phase8_modal(Phase8ModalTab::Links),
             "tools.compare" => self.open_phase8_modal(Phase8ModalTab::Compare),
             "tools.stamps" => self.open_phase8_modal(Phase8ModalTab::StampsAndXfdf),
+            "tools.form_author" => self.open_phase9_modal(Phase9ModalTab::AuthorForms),
+            "tools.ocr_verify" => self.open_phase9_modal(Phase9ModalTab::OcrVerify),
+            "tools.create_export" => self.open_phase9_modal(Phase9ModalTab::CreateExport),
+            "tools.space_audit" => self.open_phase9_modal(Phase9ModalTab::AuditPdfA),
             _ => {}
         }
     }
@@ -1763,6 +1838,144 @@ impl RePdfApp {
                 {
                     let _ = worker.send(WorkerCommand::ImportXfdf { generation, xml });
                 }
+            }
+        }
+    }
+
+    fn open_phase9_modal(&mut self, tab: Phase9ModalTab) {
+        self.phase9_ui.open = true;
+        self.phase9_ui.active_tab = tab;
+        if self.document.is_some()
+            && let Some(worker) = self.worker.as_ref()
+        {
+            match tab {
+                Phase9ModalTab::AuthorForms => {
+                    let _ = worker.send(WorkerCommand::InspectPhase9 {
+                        generation: self.doc_generation,
+                    });
+                }
+                Phase9ModalTab::AuditPdfA => {
+                    let _ = worker.send(WorkerCommand::RunSpaceAudit {
+                        generation: self.doc_generation,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_phase9_action(&mut self, action: Phase9Action) {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        let generation = self.doc_generation;
+        match action {
+            Phase9Action::RefreshForms => {
+                let _ = worker.send(WorkerCommand::InspectPhase9 { generation });
+            }
+            Phase9Action::AddFormField(spec) => {
+                let _ = worker.send(WorkerCommand::AddFormField { generation, spec });
+            }
+            Phase9Action::UpdateFormField {
+                name,
+                new_rect_pt,
+                tooltip,
+                calc_formula,
+                options,
+                read_only,
+            } => {
+                let _ = worker.send(WorkerCommand::UpdateFormField {
+                    generation,
+                    name,
+                    new_rect_pt,
+                    tooltip,
+                    calc_formula,
+                    options,
+                    read_only,
+                });
+            }
+            Phase9Action::DeleteFormField(name) => {
+                let _ = worker.send(WorkerCommand::DeleteFormField { generation, name });
+            }
+            Phase9Action::ClearForms => {
+                let _ = worker.send(WorkerCommand::ClearFormFields { generation });
+            }
+            Phase9Action::RecalculateForms => {
+                let _ = worker.send(WorkerCommand::RecalculateFormFields { generation });
+            }
+            Phase9Action::RunOcrPreview {
+                page_range,
+                preprocess,
+            } => {
+                let total = self.document.as_ref().map(|d| d.page_count()).unwrap_or(0);
+                let page_indices = if page_range.trim().is_empty() {
+                    vec![self.current_page]
+                } else {
+                    repdf_core::parse_page_ranges(&page_range, total)
+                        .unwrap_or_else(|_| vec![self.current_page])
+                };
+                let _ = worker.send(WorkerCommand::RunOcrPreview {
+                    generation,
+                    page_indices,
+                    preprocess,
+                });
+            }
+            Phase9Action::CommitVerifiedOcr(words) => {
+                let _ = worker.send(WorkerCommand::CommitVerifiedOcr { generation, words });
+                self.phase9_ui.ocr_words.clear();
+            }
+            Phase9Action::CreateFromImagesPick => {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .set_title("Select Images to Combine into PDF")
+                    .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+                    .pick_files()
+                    && !paths.is_empty()
+                {
+                    let next_gen = self.doc_generation.wrapping_add(1);
+                    self.doc_generation = next_gen;
+                    self.is_loading = true;
+                    self.loading_name = Some("Images.pdf".to_string());
+                    let _ = worker.send(WorkerCommand::CreatePdfFromImages {
+                        generation: next_gen,
+                        paths,
+                        name: "Images.pdf".to_string(),
+                    });
+                    self.phase9_ui.open = false;
+                }
+            }
+            Phase9Action::CreateFromText { title, text } => {
+                let next_gen = self.doc_generation.wrapping_add(1);
+                self.doc_generation = next_gen;
+                self.is_loading = true;
+                self.loading_name = Some(format!("{}.pdf", title.trim()));
+                let _ = worker.send(WorkerCommand::CreatePdfFromText {
+                    generation: next_gen,
+                    title,
+                    text,
+                });
+                self.phase9_ui.open = false;
+            }
+            Phase9Action::ExportAs(fmt) => {
+                let default_name = format!("export.{fmt}");
+                if let Some(target_path) = rfd::FileDialog::new()
+                    .set_title(format!("Export as {}", fmt.to_ascii_uppercase()))
+                    .add_filter(&fmt.to_ascii_uppercase(), &[fmt.as_str()])
+                    .set_file_name(&default_name)
+                    .save_file()
+                {
+                    let _ = worker.send(WorkerCommand::ExportDocumentAs {
+                        generation,
+                        format: fmt,
+                        target_path,
+                        page_index: self.current_page,
+                    });
+                }
+            }
+            Phase9Action::RefreshAudit => {
+                let _ = worker.send(WorkerCommand::RunSpaceAudit { generation });
+            }
+            Phase9Action::ApplyOptimize(opts) => {
+                let _ = worker.send(WorkerCommand::ApplyAdvancedOptimize { generation, opts });
             }
         }
     }
@@ -3694,6 +3907,18 @@ impl RePdfApp {
                         .clicked()
                     {
                         self.open_phase8_modal(Phase8ModalTab::Print);
+                    }
+
+                    if ui
+                        .add(egui::Button::new("Tools+"))
+                        .on_hover_text("Form Authoring, OCR Verify, Create/Export PDF & Space Audit / PDF/A-2b")
+                        .clicked()
+                    {
+                        self.open_phase9_modal(if has_doc {
+                            Phase9ModalTab::AuthorForms
+                        } else {
+                            Phase9ModalTab::CreateExport
+                        });
                     }
                 });
             });
@@ -5836,6 +6061,15 @@ impl eframe::App for RePdfApp {
             page_count,
         ) {
             self.handle_phase8_action(p8_act);
+        }
+        if let Some(p9_act) = render_phase9_modal(
+            &ctx,
+            pal,
+            &mut self.phase9_ui,
+            self.document.is_some(),
+            self.current_page,
+        ) {
+            self.handle_phase9_action(p9_act);
         }
         self.handle_frameless_resize_edges(&ctx);
     }

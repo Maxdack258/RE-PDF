@@ -6,7 +6,7 @@
 ;   iscc scripts\re-pdf-installer.iss
 
 #define MyAppName "RE PDF"
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.5.0"
 #define MyAppPublisher "RE PDF Contributors"
 #define MyAppURL "https://github.com/Maxdack258/RE-PDF"
 #define MyAppExeName "re-pdf.exe"
