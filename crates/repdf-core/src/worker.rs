@@ -16,6 +16,7 @@ use crate::attachments::{
 use crate::batch_redact::{
     RedactPatternKind, RedactionVerificationReport, find_sensitive_terms, verify_terms_absent,
 };
+use crate::compare::{CompareReport, compare_pdf_text, compute_visual_diff_percent};
 use crate::coords::{AffineMatrix, PdfRectPt, Point2D};
 use crate::digisig::{DigitalSignatureInfo, inspect_digital_signatures};
 use crate::document::{
@@ -30,6 +31,7 @@ use crate::forms::{
     FormFieldInfo, FormFieldUpdate, apply_form_values, flatten_acroforms, inspect_form_fields,
 };
 use crate::layers::{LayerInfo, inspect_layers, set_layer_visibility};
+use crate::links::{LinkInfo, LinkTarget, add_link, delete_link, list_links};
 use crate::metadata::{MetadataDocument, MetadataMutation, read_metadata_from_bytes};
 use crate::navigation::{
     BookmarkNode, SearchHit, extract_bookmarks, make_search_snippet, resolve_page_labels,
@@ -37,6 +39,11 @@ use crate::navigation::{
 use crate::ocr::{embed_invisible_ocr_layer, run_windows_ocr_rgba};
 use crate::pages::{PageOperation, apply_page_operation, extract_pages};
 use crate::pdfium_loader::{PdfiumSearchConfig, load_pdfium};
+use crate::polish::{
+    BatesOptions, HeaderFooterOptions, WatermarkOptions, apply_background_color,
+    apply_bates_numbering, apply_headers_footers, apply_watermark,
+};
+use crate::printing::{PrintSettings, build_print_ready_pdf, open_windows_print_dialog};
 use crate::redaction::{RedactionMark, RedactionSummary, apply_redactions};
 use crate::save::{Stage2SaveOptions, commit_stage2_atomic};
 use crate::security::{
@@ -47,6 +54,7 @@ use crate::stream_patch::{
     check_page_font_missing_chars,
 };
 use crate::text::{TextObjectInfo, TextStyle, compute_aligned_line_x, estimate_text_width_pt};
+use crate::xfdf::{CommentSummary, add_stamp_annotation, export_xfdf, import_xfdf, list_comments};
 use image::{DynamicImage, RgbaImage};
 use pdfium_render::prelude::{
     PdfBitmapFormat, PdfColor, PdfDocument, PdfDocumentMetadataTagType, PdfDocumentVersion,
@@ -308,6 +316,61 @@ pub enum WorkerCommand {
         custom_words: Vec<String>,
         fill_rgb: [u8; 3],
     },
+    InspectPhase8 {
+        generation: u64,
+    },
+    ApplyWatermark {
+        generation: u64,
+        opts: WatermarkOptions,
+    },
+    ApplyBackground {
+        generation: u64,
+        rgb: [u8; 3],
+        page_range: String,
+    },
+    ApplyHeadersFooters {
+        generation: u64,
+        opts: HeaderFooterOptions,
+    },
+    ApplyBates {
+        generation: u64,
+        opts: BatesOptions,
+    },
+    AddLink {
+        generation: u64,
+        page_index: usize,
+        rect_pt: PdfRectPt,
+        target: LinkTarget,
+    },
+    DeleteLink {
+        generation: u64,
+        annot_id: (u32, u16),
+    },
+    AddStamp {
+        generation: u64,
+        page_index: usize,
+        rect_pt: PdfRectPt,
+        label: String,
+        color_rgb: [u8; 3],
+        include_date: bool,
+    },
+    ExportXfdf {
+        generation: u64,
+        target_path: PathBuf,
+    },
+    ImportXfdf {
+        generation: u64,
+        xml: String,
+    },
+    CompareWithFile {
+        generation: u64,
+        other_path: PathBuf,
+    },
+    PrintDocument {
+        generation: u64,
+        settings: PrintSettings,
+        export_only_path: Option<PathBuf>,
+    },
     Shutdown,
 }
 
@@ -477,6 +540,28 @@ pub enum WorkerEvent {
         generation: u64,
         summary: RedactionSummary,
         report: RedactionVerificationReport,
+    },
+    Phase8Inspected {
+        generation: u64,
+        links: Vec<LinkInfo>,
+        comments: Vec<CommentSummary>,
+    },
+    ComparisonCompleted {
+        generation: u64,
+        report: CompareReport,
+    },
+    XfdfExported {
+        generation: u64,
+        path: PathBuf,
+    },
+    XfdfImported {
+        generation: u64,
+        count: usize,
+    },
+    PrintReadySaved {
+        generation: u64,
+        path: PathBuf,
+        sent_to_printer: bool,
     },
     OperationFailed {
         generation: u64,
@@ -3934,8 +4019,263 @@ impl<'a> SessionState<'a> {
                     Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
                 }
             }
+            WorkerCommand::InspectPhase8 { generation } => {
+                if let Ok(bytes) = self.snapshot_document_bytes(generation) {
+                    self.emit(WorkerEvent::Phase8Inspected {
+                        generation,
+                        links: list_links(&bytes),
+                        comments: list_comments(&bytes),
+                    });
+                }
+            }
+            WorkerCommand::ApplyWatermark { generation, opts } => {
+                self.run_phase8_mutation(generation, "Apply Watermark", |b| {
+                    apply_watermark(b, &opts).map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::ApplyBackground {
+                generation,
+                rgb,
+                page_range,
+            } => {
+                self.run_phase8_mutation(generation, "Apply Background", |b| {
+                    apply_background_color(b, rgb, &page_range).map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::ApplyHeadersFooters { generation, opts } => {
+                self.run_phase8_mutation(generation, "Apply Headers / Footers", |b| {
+                    apply_headers_footers(b, &opts).map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::ApplyBates { generation, opts } => {
+                self.run_phase8_mutation(generation, "Apply Bates Numbering", |b| {
+                    apply_bates_numbering(b, &opts).map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::AddLink {
+                generation,
+                page_index,
+                rect_pt,
+                target,
+            } => {
+                self.run_phase8_mutation(generation, "Add Link", |b| {
+                    add_link(b, page_index, rect_pt, &target).map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::DeleteLink {
+                generation,
+                annot_id,
+            } => {
+                self.run_phase8_mutation(generation, "Delete Link", |b| {
+                    delete_link(b, annot_id).map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::AddStamp {
+                generation,
+                page_index,
+                rect_pt,
+                label,
+                color_rgb,
+                include_date,
+            } => {
+                self.run_phase8_mutation(generation, "Add Stamp", |b| {
+                    add_stamp_annotation(b, page_index, rect_pt, &label, color_rgb, include_date)
+                        .map_err(|e| e.to_string())
+                });
+            }
+            WorkerCommand::ExportXfdf {
+                generation,
+                target_path,
+            } => {
+                let res = self
+                    .snapshot_document_bytes(generation)
+                    .map(|b| export_xfdf(&b))
+                    .and_then(|xml| std::fs::write(&target_path, xml).map_err(|e| e.to_string()));
+                match res {
+                    Ok(()) => self.emit(WorkerEvent::XfdfExported {
+                        generation,
+                        path: target_path,
+                    }),
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::ImportXfdf { generation, xml } => {
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                match import_xfdf(&before, &xml)
+                    .map_err(|e| e.to_string())
+                    .and_then(|(after, count)| {
+                        self.reload_document_from_bytes(generation, after.clone())
+                            .map(|summary| (summary, after, count))
+                    }) {
+                    Ok((summary, after, count)) => {
+                        self.emit(WorkerEvent::DocumentStructureUpdated {
+                            generation,
+                            summary,
+                            before_bytes: Arc::from(before),
+                            after_bytes: Arc::from(after.clone()),
+                            label: format!("Import {count} XFDF Comment(s)"),
+                            record_history: true,
+                        });
+                        self.emit(WorkerEvent::XfdfImported { generation, count });
+                        self.emit(WorkerEvent::Phase8Inspected {
+                            generation,
+                            links: list_links(&after),
+                            comments: list_comments(&after),
+                        });
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::CompareWithFile {
+                generation,
+                other_path,
+            } => {
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                let other_bytes = match std::fs::read(&other_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.emit(WorkerEvent::OperationFailed {
+                            generation,
+                            message: format!("Failed to read comparison PDF: {e}"),
+                        });
+                        return true;
+                    }
+                };
+                let mut report = compare_pdf_text(&before, &other_bytes);
+                let overlap = report.pages_a.min(report.pages_b).min(12);
+                if overlap > 0
+                    && let Some((doc_gen, active_doc)) = self.active_doc.as_ref()
+                    && *doc_gen == generation
+                    && let Ok(other_doc) = self.pdfium.load_pdf_from_byte_slice(&other_bytes, None)
+                {
+                    let mut visual = Vec::with_capacity(overlap);
+                    for idx in 0..overlap {
+                        let Ok(pidx) = i32::try_from(idx) else {
+                            break;
+                        };
+                        let (Ok(pa), Ok(pb)) = (active_doc.pages().get(pidx), other_doc.pages().get(pidx)) else {
+                            break;
+                        };
+                        let task = RenderTask {
+                            generation,
+                            page_index: idx,
+                            width_px: 200,
+                            height_px: 260,
+                            kind: RenderKind::Thumbnail,
+                            render_id: 0,
+                        };
+                        if let (Ok(ra), Ok(rb)) = (render_page_handle(&pa, &task), render_page_handle(&pb, &task))
+                            && let (Some(ia), Some(ib)) = (
+                                RgbaImage::from_raw(200, 260, ra),
+                                RgbaImage::from_raw(200, 260, rb),
+                            )
+                        {
+                            visual.push(compute_visual_diff_percent(&ia, &ib, 12));
+                        }
+                    }
+                    report.visual_changed_pct = visual;
+                }
+                self.emit(WorkerEvent::ComparisonCompleted { generation, report });
+            }
+            WorkerCommand::PrintDocument {
+                generation,
+                settings,
+                export_only_path,
+            } => {
+                let bytes = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                match build_print_ready_pdf(&bytes, &settings).map_err(|e| e.to_string()) {
+                    Ok(out_bytes) => {
+                        let (target, send_to_printer) = match export_only_path {
+                            Some(p) => (p, false),
+                            None => (
+                                std::env::temp_dir().join(format!("repdf_print_{generation}.pdf")),
+                                true,
+                            ),
+                        };
+                        let tmp = target.with_extension("repdf.tmp");
+                        let write_res = std::fs::write(&tmp, &out_bytes)
+                            .and_then(|()| std::fs::rename(&tmp, &target))
+                            .map_err(|e| format!("Failed to write print PDF: {e}"));
+                        match write_res {
+                            Ok(()) => {
+                                if send_to_printer
+                                    && let Err(err) = open_windows_print_dialog(&target)
+                                {
+                                    self.emit(WorkerEvent::OperationFailed {
+                                        generation,
+                                        message: format!("Failed to open Windows print dialog: {err}"),
+                                    });
+                                    return true;
+                                }
+                                self.emit(WorkerEvent::PrintReadySaved {
+                                    generation,
+                                    path: target,
+                                    sent_to_printer: send_to_printer,
+                                });
+                            }
+                            Err(message) => {
+                                let _ = std::fs::remove_file(&tmp);
+                                self.emit(WorkerEvent::OperationFailed { generation, message });
+                            }
+                        }
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
         }
         true
+    }
+
+    fn run_phase8_mutation<F>(&mut self, generation: u64, label: &str, f: F)
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    {
+        let before = match self.snapshot_document_bytes(generation) {
+            Ok(b) => b,
+            Err(message) => {
+                self.emit(WorkerEvent::OperationFailed { generation, message });
+                return;
+            }
+        };
+        match f(&before).and_then(|after| {
+            self.reload_document_from_bytes(generation, after.clone())
+                .map(|summary| (summary, after))
+        }) {
+            Ok((summary, after)) => {
+                self.emit(WorkerEvent::DocumentStructureUpdated {
+                    generation,
+                    summary,
+                    before_bytes: Arc::from(before),
+                    after_bytes: Arc::from(after.clone()),
+                    label: label.to_string(),
+                    record_history: true,
+                });
+                self.emit(WorkerEvent::Phase8Inspected {
+                    generation,
+                    links: list_links(&after),
+                    comments: list_comments(&after),
+                });
+            }
+            Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+        }
     }
 
     fn run_next_render(&mut self) {

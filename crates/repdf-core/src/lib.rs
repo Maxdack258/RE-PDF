@@ -8,6 +8,7 @@ pub mod annotations;
 pub mod attachments;
 pub mod batch_redact;
 pub mod cache;
+pub mod compare;
 pub mod coords;
 pub mod digisig;
 pub mod document;
@@ -17,11 +18,14 @@ pub mod fonts;
 pub mod forms;
 pub mod history;
 pub mod layers;
+pub mod links;
 pub mod metadata;
 pub mod navigation;
 pub mod ocr;
 pub mod pages;
 pub mod pdfium_loader;
+pub mod polish;
+pub mod printing;
 pub mod redaction;
 pub mod save;
 pub mod security;
@@ -29,6 +33,7 @@ pub mod signatures;
 pub mod stream_patch;
 pub mod text;
 pub mod worker;
+pub mod xfdf;
 
 pub use annotations::{NewAnnotation, add_annotation_to_bytes};
 pub use attachments::{
@@ -38,6 +43,9 @@ pub use batch_redact::{
     RedactPatternKind, RedactionVerificationReport, find_sensitive_terms, verify_terms_absent,
 };
 pub use cache::{ByteBoundedLruCache, DEFAULT_PAGE_CACHE_BYTES, DEFAULT_THUMB_CACHE_BYTES};
+pub use compare::{
+    CompareReport, PageTextDiff, compare_pdf_text, compute_visual_diff_percent,
+};
 pub use coords::{
     AffineMatrix, HandleKind, PageCoordinateTransform, PdfRectPt, Point2D, ScreenRect, SnapGuide,
     SnapResult, compute_snap_guides, hit_test_topmost, resize_pdf_rect, select_in_marquee,
@@ -61,6 +69,7 @@ pub use forms::{
 };
 pub use history::{Command, DocumentCommand, HistoryStack};
 pub use layers::{LayerInfo, inspect_layers, set_layer_visibility};
+pub use links::{LinkInfo, LinkTarget, add_link, delete_link, list_links};
 pub use metadata::{
     DiffKind, MetadataDiffEntry, MetadataDocument, MetadataMutation, PdfDate, PrivacyAuditReport,
     PrivacyRiskLevel, STANDARD_INFO_KEYS, TrappedValue, apply_metadata_to_doc, audit_privacy_risks,
@@ -82,6 +91,14 @@ pub use pages::{
 pub use pdfium_loader::{
     PDFIUM_DLL_ENV_VAR, PdfiumSearchConfig, candidate_pdfium_paths, load_pdfium,
     load_pdfium_from_path, locate_pdfium_library,
+};
+pub use polish::{
+    BatesOptions, HeaderFooterOptions, WatermarkOptions, apply_background_color,
+    apply_bates_numbering, apply_headers_footers, apply_watermark,
+};
+pub use printing::{
+    PrintLayout, PrintSettings, PrintSizing, build_print_ready_pdf, compute_booklet_sheets,
+    open_windows_print_dialog,
 };
 pub use redaction::{
     RedactionMark, RedactionSummary, apply_redactions, verify_redacted_text_absent,
@@ -105,3 +122,6 @@ pub use text::{
     find_block_for_object,
 };
 pub use worker::{DocumentWorker, WorkerCommand, WorkerEvent};
+pub use xfdf::{
+    CommentSummary, StampPreset, add_stamp_annotation, export_xfdf, import_xfdf, list_comments,
+};

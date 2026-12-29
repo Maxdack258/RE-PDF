@@ -221,38 +221,56 @@ pub fn render_inline_text_editor(
         }
     });
 
-    // Floating mini action bar positioned neatly beneath (or above) the block.
-    let bar_pos = Pos2::new(editor_rect.left(), editor_rect.bottom() + 4.0);
-    let bar_rect = Rect::from_min_size(bar_pos, Vec2::new(260.0, 28.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
-        Frame::new()
-            .fill(p.surface_elevated)
-            .stroke(Stroke::new(1.0, p.border_muted))
-            .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
-            .inner_margin(Margin::symmetric(6, 3))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if ui
-                        .add(theme::primary_button("Apply"))
-                        .on_hover_text("Commit text edit (Ctrl+Enter)")
-                        .clicked()
-                    {
-                        commit_clicked = true;
-                    }
-                    if ui
-                        .add(theme::secondary_button(p, "Cancel"))
-                        .on_hover_text("Discard edit (Esc)")
-                        .clicked()
-                    {
-                        cancel_clicked = true;
-                    }
-                    if edit.has_subset_font {
-                        theme::status_pill(ui, "Subset", theme::STATUS_WARN);
-                    }
-                });
-            });
-    });
+    // Floating mini action bar positioned neatly beneath the block.
+    // Rendered in a Foreground Area with explicit pointer cursors so the
+    // multiline TextEdit's I-beam never bleeds over Apply / Cancel.
+    let bar_pos = Pos2::new(editor_rect.left(), editor_rect.bottom() + 6.0);
+    let mut bar_hovered = false;
+    egui::Area::new(egui::Id::unique("inline_pdf_text_action_bar"))
+        .fixed_pos(bar_pos)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            let bar_resp = Frame::new()
+                .fill(p.surface_elevated)
+                .stroke(Stroke::new(1.0, p.border_muted))
+                .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
+                .inner_margin(Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let apply_resp = ui
+                            .add(theme::primary_button("Apply"))
+                            .on_hover_text("Commit text edit (Ctrl+Enter)")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if apply_resp.clicked() {
+                            commit_clicked = true;
+                        }
+                        let cancel_resp = ui
+                            .add(theme::secondary_button(p, "Cancel"))
+                            .on_hover_text("Discard edit (Esc)")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if cancel_resp.clicked() {
+                            cancel_clicked = true;
+                        }
+                        if apply_resp.hovered() || cancel_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if edit.has_subset_font {
+                            theme::status_pill(ui, "Subset", theme::STATUS_WARN);
+                        }
+                    });
+                })
+                .response;
+            if bar_resp.hovered() {
+                bar_hovered = true;
+            }
+        });
+    if bar_hovered && ui.input(|i| i.pointer.hover_pos().is_some()) {
+        // Ensure hovering action bar padding uses standard pointer rather than I-beam.
+        if ui.ctx().output(|o| o.cursor_icon == egui::CursorIcon::Text) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+        }
+    }
 
     if cancel_clicked {
         state.active_edit = None;

@@ -127,6 +127,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: "tools.attachments", label: "Attachments: Manage Embedded Files", category: "Protect", shortcut: "" },
     PaletteCommand { id: "tools.digisigs", label: "Digital Signatures: Inspect & Verify", category: "Protect", shortcut: "" },
     PaletteCommand { id: "tools.batch_redact", label: "Redact: Pattern & Word-List Batch Scan", category: "Protect", shortcut: "" },
+    PaletteCommand { id: "tools.print", label: "Print / Export Print-Ready PDF (N-Up, Booklet)", category: "Polish", shortcut: "Ctrl+P" },
+    PaletteCommand { id: "tools.watermark", label: "Polish: Watermark, Background & Headers/Footers", category: "Polish", shortcut: "" },
+    PaletteCommand { id: "tools.bates", label: "Polish: Bates Numbering", category: "Polish", shortcut: "" },
+    PaletteCommand { id: "tools.links", label: "Links: Edit Hyperlinks", category: "Polish", shortcut: "" },
+    PaletteCommand { id: "tools.compare", label: "Compare: Diff Against Another PDF", category: "Polish", shortcut: "" },
+    PaletteCommand { id: "tools.stamps", label: "Review: Stamps, Comments & XFDF", category: "Polish", shortcut: "" },
 ];
 
 /// Filters palette commands by case-insensitive substring match against label, category, or id.

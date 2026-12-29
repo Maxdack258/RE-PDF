@@ -15,6 +15,7 @@ use crate::phase6_ui::{
     render_recovery_modal, render_tab_strip, reveal_in_explorer,
 };
 use crate::phase7_ui::{Phase7Action, Phase7ModalTab, Phase7UiState, render_phase7_modal};
+use crate::phase8_ui::{Phase8Action, Phase8ModalTab, Phase8UiState, render_phase8_modal};
 use crate::text_ui::{
     ActiveTextEdit, TextEditAction, TextEditorState, render_inline_text_editor,
     render_text_inspector_section,
@@ -226,6 +227,7 @@ pub struct RePdfApp {
     // Phase 6 Tabs, Search, Bookmarks, Page Labels, Layouts, Command Palette & Recovery.
     phase6_ui: Phase6UiState,
     phase7_ui: Phase7UiState,
+    phase8_ui: Phase8UiState,
     force_close_window: bool,
     opening_for_existing_tab: bool,
     last_canvas_viewport_rect: Rect,
@@ -312,6 +314,7 @@ impl RePdfApp {
             phase5_drag: None,
             phase6_ui: Phase6UiState::default(),
             phase7_ui: Phase7UiState::default(),
+            phase8_ui: Phase8UiState::default(),
             force_close_window: false,
             opening_for_existing_tab: false,
             last_canvas_viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0)),
@@ -1054,6 +1057,56 @@ impl RePdfApp {
                     self.phase7_ui.last_verify_report = Some(report);
                     self.show_toast(ctx, msg);
                 }
+                WorkerEvent::Phase8Inspected {
+                    generation,
+                    links,
+                    comments,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    self.phase8_ui.links = links;
+                    self.phase8_ui.comments = comments;
+                }
+                WorkerEvent::ComparisonCompleted { generation, report } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    let summary = format!(
+                        "Compare ready: +{} / −{} line(s)",
+                        report.total_added(),
+                        report.total_removed()
+                    );
+                    self.phase8_ui.last_compare = Some(report);
+                    self.show_toast(ctx, summary);
+                }
+                WorkerEvent::XfdfExported { generation, path } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    self.show_toast(ctx, format!("Exported XFDF to {}", path.display()));
+                }
+                WorkerEvent::XfdfImported { generation, count } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    self.show_toast(ctx, format!("Imported {count} comment(s) from XFDF"));
+                }
+                WorkerEvent::PrintReadySaved {
+                    generation,
+                    path,
+                    sent_to_printer,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    let msg = if sent_to_printer {
+                        "Sent print-ready PDF to Windows print dialog".to_string()
+                    } else {
+                        format!("Saved print-ready PDF to {}", path.display())
+                    };
+                    self.show_toast(ctx, msg);
+                }
                 WorkerEvent::OperationFailed { generation, message } => {
                     if generation != self.doc_generation {
                         continue;
@@ -1388,6 +1441,12 @@ impl RePdfApp {
             "tools.attachments" => self.open_phase7_modal(Phase7ModalTab::Attachments),
             "tools.digisigs" => self.open_phase7_modal(Phase7ModalTab::Signatures),
             "tools.batch_redact" => self.open_phase7_modal(Phase7ModalTab::BatchRedact),
+            "tools.print" => self.open_phase8_modal(Phase8ModalTab::Print),
+            "tools.watermark" => self.open_phase8_modal(Phase8ModalTab::WatermarkAndHf),
+            "tools.bates" => self.open_phase8_modal(Phase8ModalTab::Bates),
+            "tools.links" => self.open_phase8_modal(Phase8ModalTab::Links),
+            "tools.compare" => self.open_phase8_modal(Phase8ModalTab::Compare),
+            "tools.stamps" => self.open_phase8_modal(Phase8ModalTab::StampsAndXfdf),
             _ => {}
         }
     }
@@ -1571,6 +1630,139 @@ impl RePdfApp {
                     custom_words,
                     fill_rgb,
                 });
+            }
+        }
+    }
+
+    fn open_phase8_modal(&mut self, tab: Phase8ModalTab) {
+        self.phase8_ui.open = true;
+        self.phase8_ui.active_tab = tab;
+        if self.document.is_some()
+            && let Some(worker) = self.worker.as_ref()
+        {
+            let _ = worker.send(WorkerCommand::InspectPhase8 {
+                generation: self.doc_generation,
+            });
+        }
+    }
+
+    fn handle_phase8_action(&mut self, action: Phase8Action) {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        let generation = self.doc_generation;
+        match action {
+            Phase8Action::Refresh => {
+                let _ = worker.send(WorkerCommand::InspectPhase8 { generation });
+            }
+            Phase8Action::SendToPrinter(settings) => {
+                let _ = worker.send(WorkerCommand::PrintDocument {
+                    generation,
+                    settings,
+                    export_only_path: None,
+                });
+            }
+            Phase8Action::ExportPrintPdf(settings) => {
+                if let Some(target) = rfd::FileDialog::new()
+                    .set_title("Export Print-Ready PDF")
+                    .add_filter("PDF Document", &["pdf"])
+                    .set_file_name("print-ready.pdf")
+                    .save_file()
+                {
+                    let _ = worker.send(WorkerCommand::PrintDocument {
+                        generation,
+                        settings,
+                        export_only_path: Some(target),
+                    });
+                }
+            }
+            Phase8Action::ApplyWatermark(opts) => {
+                let _ = worker.send(WorkerCommand::ApplyWatermark { generation, opts });
+            }
+            Phase8Action::ApplyBackground { rgb, page_range } => {
+                let _ = worker.send(WorkerCommand::ApplyBackground {
+                    generation,
+                    rgb,
+                    page_range,
+                });
+            }
+            Phase8Action::ApplyHeadersFooters(opts) => {
+                let _ = worker.send(WorkerCommand::ApplyHeadersFooters { generation, opts });
+            }
+            Phase8Action::ApplyBates(opts) => {
+                let _ = worker.send(WorkerCommand::ApplyBates { generation, opts });
+            }
+            Phase8Action::AddLink {
+                page_index,
+                rect_pt,
+                target,
+            } => {
+                let _ = worker.send(WorkerCommand::AddLink {
+                    generation,
+                    page_index,
+                    rect_pt,
+                    target,
+                });
+            }
+            Phase8Action::DeleteLink(annot_id) => {
+                let _ = worker.send(WorkerCommand::DeleteLink {
+                    generation,
+                    annot_id,
+                });
+            }
+            Phase8Action::ComparePickFile => {
+                if let Some(other_path) = rfd::FileDialog::new()
+                    .set_title("Choose PDF to Compare")
+                    .add_filter("PDF Document", &["pdf"])
+                    .pick_file()
+                {
+                    self.phase8_ui.last_compare_name = other_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned());
+                    let _ = worker.send(WorkerCommand::CompareWithFile {
+                        generation,
+                        other_path,
+                    });
+                }
+            }
+            Phase8Action::AddStamp {
+                page_index,
+                rect_pt,
+                label,
+                color_rgb,
+                include_date,
+            } => {
+                let _ = worker.send(WorkerCommand::AddStamp {
+                    generation,
+                    page_index,
+                    rect_pt,
+                    label,
+                    color_rgb,
+                    include_date,
+                });
+            }
+            Phase8Action::ExportXfdfPickFile => {
+                if let Some(target_path) = rfd::FileDialog::new()
+                    .set_title("Export Comments as XFDF")
+                    .add_filter("XFDF XML", &["xfdf"])
+                    .set_file_name("comments.xfdf")
+                    .save_file()
+                {
+                    let _ = worker.send(WorkerCommand::ExportXfdf {
+                        generation,
+                        target_path,
+                    });
+                }
+            }
+            Phase8Action::ImportXfdfPickFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import Comments from XFDF")
+                    .add_filter("XFDF XML", &["xfdf", "xml"])
+                    .pick_file()
+                    && let Ok(xml) = std::fs::read_to_string(&path)
+                {
+                    let _ = worker.send(WorkerCommand::ImportXfdf { generation, xml });
+                }
             }
         }
     }
@@ -2906,6 +3098,13 @@ impl RePdfApp {
         if open_p {
             self.open_file_dialog();
         }
+        let print_p = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            ctrl && !i.modifiers.shift && i.key_pressed(Key::P)
+        });
+        if print_p && self.document.is_some() {
+            self.open_phase8_modal(Phase8ModalTab::Print);
+        }
         if save_p && self.document.is_some() {
             self.save_document(false);
         }
@@ -3202,13 +3401,18 @@ impl RePdfApp {
 
     fn render_top_ribbon(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        let frame = theme::chrome_panel_frame(p, Margin::symmetric(10, 5));
+        let frame = theme::chrome_panel_frame(p, Margin::symmetric(10, 4));
+        let has_doc = self.document.is_some();
+
         egui::Panel::top("top_ribbon")
             .frame(frame)
             .show_separator_line(true)
             .show(ui, |ui| {
+                // Row 1: Primary navigation modes & file commit actions.
+                // Kept concise so Save / Save As / Optimize never collide with modes even at 840px width.
+                let compact_modes = ui.available_width() < 980.0;
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
 
                     if theme::panel_toggle_button(
                         ui,
@@ -3238,7 +3442,12 @@ impl RePdfApp {
                         } else {
                             self.active_mode == mode
                         };
-                        if ui.add(theme::mode_button(p, mode.label(), active)).clicked() {
+                        let label = if compact_modes && mode == AppMode::SelectEdit {
+                            "Select"
+                        } else {
+                            mode.label()
+                        };
+                        if ui.add(theme::mode_button(p, label, active)).clicked() {
                             if mode == AppMode::Metadata {
                                 if self.metadata_ui.open {
                                     self.metadata_ui.open = false;
@@ -3255,8 +3464,75 @@ impl RePdfApp {
                         }
                     }
 
-                    if self.active_mode == AppMode::Image && self.document.is_some() {
-                        theme::ribbon_divider(ui, p);
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if theme::panel_toggle_button(
+                            ui,
+                            p,
+                            false,
+                            self.inspector_open,
+                            "Toggle property inspector",
+                        )
+                        .clicked()
+                        {
+                            self.inspector_open = !self.inspector_open;
+                            self.inspector_pinned = self.inspector_open;
+                        }
+
+                        if ui
+                            .add_enabled(
+                                has_doc && !self.is_saving,
+                                theme::secondary_button(p, "Optimize"),
+                            )
+                            .on_hover_text("Save & Optimize (prune unused objects, renumber, compress streams)")
+                            .clicked()
+                        {
+                            self.save_document_with_options(true, true);
+                        }
+
+                        if ui
+                            .add_enabled(
+                                has_doc && !self.is_saving,
+                                theme::secondary_button(p, "Save As"),
+                            )
+                            .on_hover_text("Save copy to a new PDF (Ctrl+Shift+S)")
+                            .clicked()
+                        {
+                            self.save_document(true);
+                        }
+
+                        let can_save = has_doc && !self.is_saving;
+                        let save_label = if self.is_saving { "Saving…" } else { "Save" };
+                        let save_btn = if self.history.is_dirty() {
+                            theme::primary_button(save_label)
+                        } else {
+                            theme::secondary_button(p, save_label)
+                        };
+                        if ui
+                            .add_enabled(can_save, save_btn)
+                            .on_hover_text("Atomic Two-Stage Save (Ctrl+S)")
+                            .clicked()
+                        {
+                            self.save_document(false);
+                        }
+                    });
+                });
+
+                ui.add_space(2.0);
+                let line_rect = ui.available_rect_before_wrap();
+                ui.painter().hline(
+                    line_rect.x_range(),
+                    line_rect.top(),
+                    Stroke::new(1.0, p.border_muted.gamma_multiply(0.35)),
+                );
+                ui.add_space(3.0);
+
+                // Row 2: History, zoom, view layout, navigation & Phase 7/8 toolbars.
+                // Uses horizontal_wrapped so controls gracefully wrap instead of overlapping at narrow widths.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+
+                    if self.active_mode == AppMode::Image && has_doc {
                         if ui
                             .add(theme::secondary_button(p, "Insert Image"))
                             .on_hover_text("Place a PNG, JPG, BMP, or WebP onto the current page")
@@ -3264,9 +3540,8 @@ impl RePdfApp {
                         {
                             self.pick_and_insert_image(self.current_page);
                         }
+                        theme::ribbon_divider(ui, p);
                     }
-
-                    theme::ribbon_divider(ui, p);
 
                     let undo_tip = self
                         .history
@@ -3300,7 +3575,6 @@ impl RePdfApp {
 
                     theme::ribbon_divider(ui, p);
 
-                    let has_doc = self.document.is_some();
                     if ui
                         .add_enabled(has_doc, egui::Button::new("−"))
                         .on_hover_text("Zoom out (Ctrl+-)")
@@ -3396,6 +3670,8 @@ impl RePdfApp {
                         self.phase6_ui.palette_selected = 0;
                     }
 
+                    theme::ribbon_divider(ui, p);
+
                     if ui
                         .add_enabled(has_doc, egui::Button::new("Protect"))
                         .on_hover_text("Security (AES-256), Layers, Attachments, Signatures & Batch Redact")
@@ -3404,57 +3680,21 @@ impl RePdfApp {
                         self.open_phase7_modal(Phase7ModalTab::Security);
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if theme::panel_toggle_button(
-                            ui,
-                            p,
-                            false,
-                            self.inspector_open,
-                            "Toggle property inspector",
-                        )
+                    if ui
+                        .add_enabled(has_doc, egui::Button::new("Polish"))
+                        .on_hover_text("Watermark, Background, Headers/Footers, Bates, Links, Compare & Stamps/XFDF")
                         .clicked()
-                        {
-                            self.inspector_open = !self.inspector_open;
-                            self.inspector_pinned = self.inspector_open;
-                        }
+                    {
+                        self.open_phase8_modal(Phase8ModalTab::WatermarkAndHf);
+                    }
 
-                        if ui
-                            .add_enabled(
-                                has_doc && !self.is_saving,
-                                theme::secondary_button(p, "Optimize"),
-                            )
-                            .on_hover_text("Save & Optimize (prune unused objects, renumber, compress streams)")
-                            .clicked()
-                        {
-                            self.save_document_with_options(true, true);
-                        }
-
-                        if ui
-                            .add_enabled(
-                                has_doc && !self.is_saving,
-                                theme::secondary_button(p, "Save As"),
-                            )
-                            .on_hover_text("Save copy to a new PDF (Ctrl+Shift+S)")
-                            .clicked()
-                        {
-                            self.save_document(true);
-                        }
-
-                        let can_save = has_doc && !self.is_saving;
-                        let save_label = if self.is_saving { "Saving…" } else { "Save" };
-                        let save_btn = if self.history.is_dirty() {
-                            theme::primary_button(save_label)
-                        } else {
-                            theme::secondary_button(p, save_label)
-                        };
-                        if ui
-                            .add_enabled(can_save, save_btn)
-                            .on_hover_text("Atomic Two-Stage Save (Ctrl+S)")
-                            .clicked()
-                        {
-                            self.save_document(false);
-                        }
-                    });
+                    if ui
+                        .add_enabled(has_doc, egui::Button::new("Print"))
+                        .on_hover_text("Print / Export Print-Ready PDF (1-Up, 2-Up, 4-Up, Booklet) (Ctrl+P)")
+                        .clicked()
+                    {
+                        self.open_phase8_modal(Phase8ModalTab::Print);
+                    }
                 });
             });
     }
@@ -5585,6 +5825,17 @@ impl eframe::App for RePdfApp {
             render_phase7_modal(&ctx, pal, &mut self.phase7_ui, self.document.is_some())
         {
             self.handle_phase7_action(p7_act);
+        }
+        let page_count = self.document.as_ref().map(|d| d.page_count()).unwrap_or(0);
+        if let Some(p8_act) = render_phase8_modal(
+            &ctx,
+            pal,
+            &mut self.phase8_ui,
+            self.document.is_some(),
+            self.current_page,
+            page_count,
+        ) {
+            self.handle_phase8_action(p8_act);
         }
         self.handle_frameless_resize_edges(&ctx);
     }

@@ -8,6 +8,7 @@ mod pages_ui;
 mod phase5_ui;
 mod phase6_ui;
 mod phase7_ui;
+mod phase8_ui;
 mod text_ui;
 mod theme;
 
