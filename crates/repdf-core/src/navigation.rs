@@ -137,6 +137,8 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: "tools.ocr_verify", label: "OCR: Pre-process, Multi-Page Scan & Verify", category: "Tools", shortcut: "" },
     PaletteCommand { id: "tools.create_export", label: "Create / Export PDF (Images, TXT, HTML, RTF, DOCX)", category: "File", shortcut: "" },
     PaletteCommand { id: "tools.space_audit", label: "Audit: Space Usage, Image Optimizer & PDF/A-2b", category: "Tools", shortcut: "" },
+    PaletteCommand { id: "tools.accessibility", label: "Accessibility Checker & Basic Tagging", category: "Tools", shortcut: "" },
+    PaletteCommand { id: "tools.preferences", label: "Preferences & Defaults…", category: "File", shortcut: "Ctrl+," },
 ];
 
 /// Filters palette commands by case-insensitive substring match against label, category, or id.

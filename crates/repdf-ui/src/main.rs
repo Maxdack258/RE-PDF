@@ -10,6 +10,7 @@ mod phase6_ui;
 mod phase7_ui;
 mod phase8_ui;
 mod phase9_ui;
+mod phase10_ui;
 mod text_ui;
 mod theme;
 

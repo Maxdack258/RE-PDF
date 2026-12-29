@@ -4,6 +4,7 @@
 //! remain isolated on a single dedicated worker thread because PDFium itself is
 //! not safe for concurrent multi-threaded mutation.
 
+pub mod accessibility;
 pub mod annotations;
 pub mod attachments;
 pub mod audit;
@@ -29,6 +30,7 @@ pub mod ocr_enhance;
 pub mod pages;
 pub mod pdfium_loader;
 pub mod polish;
+pub mod prefs;
 pub mod printing;
 pub mod redaction;
 pub mod save;
@@ -39,6 +41,10 @@ pub mod text;
 pub mod worker;
 pub mod xfdf;
 
+pub use accessibility::{
+    A11yCheckItem, A11ySeverity, AccessibilityReport, TagNodeSummary, apply_accessibility_fixes,
+    inspect_accessibility,
+};
 pub use annotations::{NewAnnotation, add_annotation_to_bytes};
 pub use attachments::{
     AttachmentInfo, add_attachment, delete_attachment, extract_attachment, list_attachments,
@@ -116,6 +122,7 @@ pub use polish::{
     BatesOptions, HeaderFooterOptions, WatermarkOptions, apply_background_color,
     apply_bates_numbering, apply_headers_footers, apply_watermark,
 };
+pub use prefs::{AppPreferences, default_prefs_path, load_preferences, save_preferences};
 pub use printing::{
     PrintLayout, PrintSettings, PrintSizing, build_print_ready_pdf, compute_booklet_sheets,
     open_windows_print_dialog,

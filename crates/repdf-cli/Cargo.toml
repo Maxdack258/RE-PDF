@@ -1,0 +1,20 @@
+[package]
+name = "repdf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Headless CLI automation tool, JSON batch runner, and opt-in stdio MCP server for RE PDF."
+
+[[bin]]
+name = "repdf-cli"
+path = "src/main.rs"
+
+[dependencies]
+lopdf.workspace = true
+repdf-core = { path = "../repdf-core" }
+
+[lints]
+workspace = true

@@ -17,6 +17,7 @@ use crate::phase6_ui::{
 use crate::phase7_ui::{Phase7Action, Phase7ModalTab, Phase7UiState, render_phase7_modal};
 use crate::phase8_ui::{Phase8Action, Phase8ModalTab, Phase8UiState, render_phase8_modal};
 use crate::phase9_ui::{Phase9Action, Phase9ModalTab, Phase9UiState, render_phase9_modal};
+use crate::phase10_ui::{Phase10Action, Phase10ModalTab, Phase10UiState, render_phase10_modal};
 use crate::text_ui::{
     ActiveTextEdit, TextEditAction, TextEditorState, render_inline_text_editor,
     render_text_inspector_section,
@@ -230,6 +231,7 @@ pub struct RePdfApp {
     phase7_ui: Phase7UiState,
     phase8_ui: Phase8UiState,
     phase9_ui: Phase9UiState,
+    phase10_ui: Phase10UiState,
     force_close_window: bool,
     opening_for_existing_tab: bool,
     last_canvas_viewport_rect: Rect,
@@ -242,6 +244,9 @@ pub struct RePdfApp {
 
     page_cache: ByteBoundedLruCache<PageCacheKey, CachedPageTexture>,
     thumb_cache: ByteBoundedLruCache<usize, TextureHandle>,
+    stale_page_textures: HashMap<usize, TextureHandle>,
+    stale_thumb_textures: HashMap<usize, TextureHandle>,
+    pending_ink_previews: HashMap<usize, Vec<(Vec<Point2D>, [u8; 3], f32, f32)>>,
     inflight_pages: HashSet<PageCacheKey>,
     inflight_thumbs: HashSet<usize>,
     pending_fit_width: bool,
@@ -255,7 +260,12 @@ impl RePdfApp {
     /// Creates the application, applies the default dark-grey theme, spawns the
     /// PDFium worker, and opens `initial_file` if supplied via CLI arguments.
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
-        let theme_mode = ThemeMode::default();
+        let prefs = repdf_core::load_preferences(&repdf_core::default_prefs_path());
+        let theme_mode = if prefs.dark_mode {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
         theme::apply_theme(&cc.egui_ctx, theme_mode);
 
         let ctx_for_worker = cc.egui_ctx.clone();
@@ -318,6 +328,7 @@ impl RePdfApp {
             phase7_ui: Phase7UiState::default(),
             phase8_ui: Phase8UiState::default(),
             phase9_ui: Phase9UiState::default(),
+            phase10_ui: Phase10UiState::with_preferences(prefs.clone()),
             force_close_window: false,
             opening_for_existing_tab: false,
             last_canvas_viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0)),
@@ -327,12 +338,24 @@ impl RePdfApp {
             transition_repaints: 0,
             page_cache: ByteBoundedLruCache::new(DEFAULT_PAGE_CACHE_BYTES),
             thumb_cache: ByteBoundedLruCache::new(DEFAULT_THUMB_CACHE_BYTES),
+            stale_page_textures: HashMap::new(),
+            stale_thumb_textures: HashMap::new(),
+            pending_ink_previews: HashMap::new(),
             inflight_pages: HashSet::new(),
             inflight_thumbs: HashSet::new(),
             pending_fit_width: false,
             logo_small,
             logo_large,
             last_window_title: APP_TITLE.to_string(),
+        };
+
+        app.pages_ui.rail_thumb_scale = prefs.default_thumb_scale.clamp(0.5, 1.5);
+        app.phase5_ui.annot_color = prefs.default_annot_color;
+        app.phase5_ui.annot_stroke_pt = prefs.default_stroke_pt.clamp(0.5, 24.0);
+        app.phase6_ui.view_layout = match prefs.default_layout.as_str() {
+            "single" => ViewLayout::SinglePage,
+            "twoup" => ViewLayout::TwoUp,
+            _ => ViewLayout::Continuous,
         };
 
         let recovery = list_recovery_entries(&default_recovery_dir());
@@ -388,7 +411,43 @@ impl RePdfApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(3100));
     }
 
+    fn stash_all_textures_as_stale(&mut self) {
+        let best_pages: Vec<(usize, TextureHandle)> = {
+            let mut by_page: HashMap<usize, (u64, TextureHandle)> = HashMap::new();
+            for (k, v) in self.page_cache.iter() {
+                let area = (v.width_px as u64) * (v.height_px as u64);
+                let replace = by_page.get(&k.page_index).is_none_or(|(a, _)| area >= *a);
+                if replace {
+                    by_page.insert(k.page_index, (area, v.handle.clone()));
+                }
+            }
+            by_page.into_iter().map(|(pi, (_, h))| (pi, h)).collect()
+        };
+        for (pi, h) in best_pages {
+            self.stale_page_textures.insert(pi, h);
+        }
+        let thumbs: Vec<(usize, TextureHandle)> = self
+            .thumb_cache
+            .iter()
+            .map(|(pi, h)| (*pi, h.clone()))
+            .collect();
+        for (pi, h) in thumbs {
+            self.stale_thumb_textures.insert(pi, h);
+        }
+    }
+
     fn invalidate_page_renders(&mut self, page_index: usize) {
+        // Keep the previous rendered bitmap visible while the worker re-rasterizes
+        // so edits never flash a blank white page for a second.
+        if let Some(prev) = self
+            .page_cache
+            .iter()
+            .filter(|(k, _)| k.page_index == page_index)
+            .max_by_key(|(_, tex)| (tex.width_px as u64) * (tex.height_px as u64))
+            .map(|(_, tex)| tex.handle.clone())
+        {
+            self.stale_page_textures.insert(page_index, prev);
+        }
         let stale_keys: Vec<_> = self
             .page_cache
             .iter()
@@ -399,6 +458,9 @@ impl RePdfApp {
             self.page_cache.remove(&key);
         }
         self.inflight_pages.retain(|k| k.page_index != page_index);
+        if let Some(prev_thumb) = self.thumb_cache.get(&page_index).cloned() {
+            self.stale_thumb_textures.insert(page_index, prev_thumb);
+        }
         self.thumb_cache.remove(&page_index);
         self.inflight_thumbs.remove(&page_index);
     }
@@ -440,6 +502,9 @@ impl RePdfApp {
                     self.password_prompt = None;
                     self.page_cache.clear();
                     self.thumb_cache.clear();
+                    self.stale_page_textures.clear();
+                    self.stale_thumb_textures.clear();
+                    self.pending_ink_previews.clear();
                     self.inflight_pages.clear();
                     self.inflight_thumbs.clear();
                     self.page_objects.clear();
@@ -578,12 +643,16 @@ impl RePdfApp {
                                 },
                                 byte_len,
                             );
+                            // Fresh bitmap has landed: seamlessly drop stale buffer & ink overlay.
+                            self.stale_page_textures.remove(&page_index);
+                            self.pending_ink_previews.remove(&page_index);
                         }
                         RenderKind::Thumbnail => {
                             self.inflight_thumbs.remove(&page_index);
                             let name = format!("thumb_{}", page_index + 1);
                             let handle = ctx.load_texture(name, color_image, TextureOptions::LINEAR);
                             self.thumb_cache.insert(page_index, handle, byte_len);
+                            self.stale_thumb_textures.remove(&page_index);
                         }
                     }
                 }
@@ -816,6 +885,19 @@ impl RePdfApp {
                         });
                     }
                     let count = summary.page_count();
+                    let same_page_count = self
+                        .document
+                        .as_ref()
+                        .is_some_and(|d| d.page_count() == count);
+                    if same_page_count {
+                        // Stale-while-revalidating: keep previous textures visible while
+                        // the worker re-renders updated annotations/drawings/tags with zero flash.
+                        self.stash_all_textures_as_stale();
+                    } else {
+                        self.stale_page_textures.clear();
+                        self.stale_thumb_textures.clear();
+                        self.pending_ink_previews.clear();
+                    }
                     self.page_cache.clear();
                     self.thumb_cache.clear();
                     self.inflight_pages.clear();
@@ -1177,6 +1259,12 @@ impl RePdfApp {
                         ),
                     );
                 }
+                WorkerEvent::AccessibilityInspected { generation, report } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    self.phase10_ui.a11y_report = Some(report);
+                }
                 WorkerEvent::OperationFailed { generation, message } => {
                     if generation != self.doc_generation {
                         continue;
@@ -1224,7 +1312,7 @@ impl RePdfApp {
             return;
         }
         let elapsed = self.phase6_ui.last_autosave_at.elapsed().as_secs();
-        if elapsed < 60 {
+        if elapsed < self.phase10_ui.prefs.recovery_interval_secs.max(10) {
             return;
         }
         let Some(tab) = self.phase6_ui.active_tab() else {
@@ -1352,6 +1440,9 @@ impl RePdfApp {
                 self.history.clear();
                 self.page_cache.clear();
                 self.thumb_cache.clear();
+                self.stale_page_textures.clear();
+                self.stale_thumb_textures.clear();
+                self.pending_ink_previews.clear();
                 self.page_objects.clear();
                 self.page_text_blocks.clear();
                 self.selected_objects.clear();
@@ -1522,6 +1613,8 @@ impl RePdfApp {
             "tools.ocr_verify" => self.open_phase9_modal(Phase9ModalTab::OcrVerify),
             "tools.create_export" => self.open_phase9_modal(Phase9ModalTab::CreateExport),
             "tools.space_audit" => self.open_phase9_modal(Phase9ModalTab::AuditPdfA),
+            "tools.accessibility" => self.open_phase10_modal(Phase10ModalTab::Accessibility),
+            "tools.preferences" => self.open_phase10_modal(Phase10ModalTab::Preferences),
             _ => {}
         }
     }
@@ -1979,6 +2072,75 @@ impl RePdfApp {
             }
             Phase9Action::ApplyOptimize(opts) => {
                 let _ = worker.send(WorkerCommand::ApplyAdvancedOptimize { generation, opts });
+            }
+        }
+    }
+
+    fn open_phase10_modal(&mut self, tab: Phase10ModalTab) {
+        self.phase10_ui.open = true;
+        self.phase10_ui.active_tab = tab;
+        if tab == Phase10ModalTab::Accessibility
+            && self.document.is_some()
+            && let Some(worker) = self.worker.as_ref()
+        {
+            let _ = worker.send(WorkerCommand::InspectAccessibility {
+                generation: self.doc_generation,
+            });
+        }
+    }
+
+    fn handle_phase10_action(&mut self, action: Phase10Action, ctx: &egui::Context) {
+        match action {
+            Phase10Action::RefreshA11y => {
+                if let Some(worker) = self.worker.as_ref() {
+                    let _ = worker.send(WorkerCommand::InspectAccessibility {
+                        generation: self.doc_generation,
+                    });
+                }
+            }
+            Phase10Action::ApplyA11yFixes {
+                title,
+                language,
+                mark_tagged,
+                set_tab_order,
+                figure_alt,
+            } => {
+                if let Some(worker) = self.worker.as_ref() {
+                    let _ = worker.send(WorkerCommand::ApplyAccessibilityFixes {
+                        generation: self.doc_generation,
+                        title,
+                        language,
+                        mark_tagged,
+                        set_tab_order,
+                        figure_alt,
+                    });
+                }
+            }
+            Phase10Action::SavePreferences(prefs) => {
+                let path = repdf_core::default_prefs_path();
+                match repdf_core::save_preferences(&path, &prefs) {
+                    Ok(()) => {
+                        self.theme_mode = if prefs.dark_mode {
+                            ThemeMode::Dark
+                        } else {
+                            ThemeMode::Light
+                        };
+                        theme::apply_theme(ctx, self.theme_mode);
+                        self.pages_ui.rail_thumb_scale = prefs.default_thumb_scale.clamp(0.5, 1.5);
+                        self.phase5_ui.annot_color = prefs.default_annot_color;
+                        self.phase5_ui.annot_stroke_pt = prefs.default_stroke_pt.clamp(0.5, 24.0);
+                        self.phase6_ui.view_layout = match prefs.default_layout.as_str() {
+                            "single" => ViewLayout::SinglePage,
+                            "twoup" => ViewLayout::TwoUp,
+                            _ => ViewLayout::Continuous,
+                        };
+                        self.phase10_ui.prefs = prefs;
+                        self.show_toast(ctx, "Preferences saved");
+                    }
+                    Err(err) => {
+                        self.error_banner = Some(format!("Failed to save preferences: {err}"));
+                    }
+                }
             }
         }
     }
@@ -3022,6 +3184,12 @@ impl RePdfApp {
                 if points_pdf.is_empty() {
                     return;
                 }
+                let op = self.phase5_ui.annot_opacity.clamp(0.10, 1.0);
+                // Keep drawing visible immediately until the fresh PDFium raster lands.
+                self.pending_ink_previews
+                    .entry(page_index)
+                    .or_default()
+                    .push((points_pdf.clone(), color_rgb, stroke_width_pt, op));
                 if let Some(worker) = self.worker.as_ref() {
                     let _ = worker.send(WorkerCommand::AddAnnotation {
                         generation: self.doc_generation,
@@ -3031,7 +3199,7 @@ impl RePdfApp {
                             strokes_pt: vec![points_pdf],
                             color_rgb,
                             stroke_width_pt,
-                            opacity: self.phase5_ui.annot_opacity.clamp(0.10, 1.0),
+                            opacity: op,
                         },
                     });
                 }
@@ -3358,6 +3526,13 @@ impl RePdfApp {
             }
         }
 
+        let prefs_p = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            ctrl && i.key_pressed(Key::Comma)
+        });
+        if prefs_p {
+            self.open_phase10_modal(Phase10ModalTab::Preferences);
+        }
         if open_p {
             self.open_file_dialog();
         }
@@ -3512,6 +3687,7 @@ impl RePdfApp {
             .filter(|(k, _)| k.page_index == page_index)
             .max_by_key(|(_, tex)| (tex.width_px as u64) * (tex.height_px as u64))
             .map(|(_, tex)| &tex.handle)
+            .or_else(|| self.stale_page_textures.get(&page_index))
     }
 
     fn render_integrated_titlebar(&mut self, ui: &mut egui::Ui) {
@@ -3989,6 +4165,18 @@ impl RePdfApp {
                             Phase9ModalTab::CreateExport
                         });
                     }
+
+                    if ui
+                        .add(egui::Button::new("A11y"))
+                        .on_hover_text("Accessibility Checker, Tagging & Preferences (Ctrl+,)")
+                        .clicked()
+                    {
+                        self.open_phase10_modal(if has_doc {
+                            Phase10ModalTab::Accessibility
+                        } else {
+                            Phase10ModalTab::Preferences
+                        });
+                    }
                 });
             });
     }
@@ -4238,13 +4426,20 @@ impl RePdfApp {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
                             );
 
-                            if let Some(tex) = self.thumb_cache.get(&page_idx) {
+                            if let Some(tex) = self
+                                .thumb_cache
+                                .get(&page_idx)
+                                .or_else(|| self.stale_thumb_textures.get(&page_idx))
+                            {
                                 painter.image(
                                     tex.id(),
                                     page_rect,
                                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                     Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
                                 );
+                                if !self.thumb_cache.contains_key(&page_idx) {
+                                    thumb_requests.push((page_idx, dims.width_px, dims.height_px));
+                                }
                             } else {
                                 thumb_requests.push((page_idx, dims.width_px, dims.height_px));
                             }
@@ -5246,6 +5441,36 @@ impl RePdfApp {
                 }
             }
 
+            // Paint just-committed ink strokes seamlessly until PDFium returns the fresh page bitmap.
+            for (&pi, strokes) in &self.pending_ink_previews {
+                let (Some(&sr), Some(page_m)) = (visible_page_rects.get(&pi), doc.pages.get(pi)) else {
+                    continue;
+                };
+                let xform = PageCoordinateTransform::new(page_m.crop_box, page_m.rotation_degrees, sr);
+                for (pts, rgb, width_pt, op) in strokes {
+                    let col = Color32::from_rgba_unmultiplied(
+                        rgb[0],
+                        rgb[1],
+                        rgb[2],
+                        (op * 255.0).round() as u8,
+                    );
+                    let sw = (*width_pt * xform.scale()).max(1.2);
+                    for pair in pts.windows(2) {
+                        let a = xform.pdf_to_screen(pair[0]);
+                        let b = xform.pdf_to_screen(pair[1]);
+                        ui.painter().line_segment(
+                            [Pos2::new(a.x, a.y), Pos2::new(b.x, b.y)],
+                            Stroke::new(sw, col),
+                        );
+                        ui.painter().circle_filled(Pos2::new(b.x, b.y), sw * 0.5, col);
+                    }
+                    if pts.len() == 1 {
+                        let a = xform.pdf_to_screen(pts[0]);
+                        ui.painter().circle_filled(Pos2::new(a.x, a.y), sw * 0.5, col);
+                    }
+                }
+            }
+
             // Paint translucent search match highlights across visible pages.
             if !self.phase6_ui.search_hits.is_empty() {
                 let active_hi = self.phase6_ui.active_hit_index;
@@ -5685,6 +5910,86 @@ impl RePdfApp {
                     Pos2::new(sr.min_x, sr.min_y),
                     Pos2::new(sr.max_x, sr.max_y),
                 );
+                // Live visual "pre-look" preview while dragging/moving/resizing an object.
+                if let Some(DragAction::Move {
+                    page_index,
+                    current_delta,
+                    ..
+                }) = &self.drag_action
+                    && *page_index == sel_page
+                    && (current_delta.x.abs() > 0.1 || current_delta.y.abs() > 0.1)
+                {
+                    let orig_sr = xform.pdf_rect_to_screen(obj.bounds_pt);
+                    let orig_er = Rect::from_min_max(
+                        Pos2::new(orig_sr.min_x, orig_sr.min_y),
+                        Pos2::new(orig_sr.max_x, orig_sr.max_y),
+                    );
+                    painter.rect_stroke(
+                        orig_er,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0, p.border_muted.gamma_multiply(0.75)),
+                        StrokeKind::Outside,
+                    );
+                    if obj.kind == PageObjectKind::Text
+                        && let Some(ti) = obj.text_info.as_ref()
+                    {
+                        painter.rect_filled(
+                            egui_rect,
+                            CornerRadius::same(1),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+                        );
+                        let fsize = (ti.font_size_pt * xform.scale()).clamp(6.0, 96.0);
+                        let tcol = Color32::from_rgba_unmultiplied(
+                            ti.color_rgba[0],
+                            ti.color_rgba[1],
+                            ti.color_rgba[2],
+                            ti.color_rgba[3].max(160),
+                        );
+                        painter.text(
+                            Pos2::new(egui_rect.left() + 1.0, egui_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &ti.text,
+                            egui::FontId::proportional(fsize),
+                            tcol,
+                        );
+                    } else {
+                        painter.rect_filled(
+                            egui_rect,
+                            CornerRadius::same(1),
+                            Color32::from_rgba_unmultiplied(193, 95, 60, 42),
+                        );
+                    }
+                    let pill = format!("Δ {:+.1}, {:+.1} pt", current_delta.x, current_delta.y);
+                    painter.text(
+                        Pos2::new(egui_rect.left(), egui_rect.top() - 8.0),
+                        Align2::LEFT_BOTTOM,
+                        pill,
+                        egui::FontId::proportional(11.0),
+                        p.accent_primary,
+                    );
+                } else if let Some(DragAction::Handle {
+                    page_index,
+                    object_index,
+                    handle,
+                    current_angle_delta_rad,
+                    ..
+                }) = &self.drag_action
+                    && *page_index == sel_page
+                    && *object_index == idx
+                {
+                    let info = if *handle == HandleKind::Rotate {
+                        format!("{:+.1}°", current_angle_delta_rad.to_degrees())
+                    } else {
+                        format!("{:.1} × {:.1} pt", preview_rect.width(), preview_rect.height())
+                    };
+                    painter.text(
+                        Pos2::new(egui_rect.left(), egui_rect.top() - 8.0),
+                        Align2::LEFT_BOTTOM,
+                        info,
+                        egui::FontId::proportional(11.0),
+                        p.accent_primary,
+                    );
+                }
                 painter.rect_stroke(
                     egui_rect,
                     CornerRadius::ZERO,
@@ -6149,6 +6454,14 @@ impl eframe::App for RePdfApp {
             self.current_page,
         ) {
             self.handle_phase9_action(p9_act);
+        }
+        if let Some(p10_act) = render_phase10_modal(
+            &ctx,
+            pal,
+            &mut self.phase10_ui,
+            self.document.is_some(),
+        ) {
+            self.handle_phase10_action(p10_act, &ctx);
         }
         self.handle_frameless_resize_edges(&ctx);
     }

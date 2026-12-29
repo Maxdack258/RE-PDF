@@ -6,7 +6,7 @@
 ;   iscc scripts\re-pdf-installer.iss
 
 #define MyAppName "RE PDF"
-#define MyAppVersion "0.5.1"
+#define MyAppVersion "1.0.0"
 #define MyAppPublisher "RE PDF Contributors"
 #define MyAppURL "https://github.com/Maxdack258/RE-PDF"
 #define MyAppExeName "re-pdf.exe"
@@ -39,6 +39,7 @@ Name: "associatepdf"; Description: "Register RE PDF as a handler for .pdf files 
 
 [Files]
 Source: "..\target\release\re-pdf.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\repdf-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion

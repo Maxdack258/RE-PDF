@@ -9,6 +9,7 @@
 //! avoiding upstream PDFium stream-splicing/CMYK corruption bugs during editing
 //! and guaranteeing pixel-exact Undo/Redo.
 
+use crate::accessibility::{AccessibilityReport, apply_accessibility_fixes, inspect_accessibility};
 use crate::annotations::{NewAnnotation, add_annotation_to_bytes};
 use crate::attachments::{
     AttachmentInfo, add_attachment, delete_attachment, extract_attachment, list_attachments,
@@ -442,6 +443,17 @@ pub enum WorkerCommand {
         generation: u64,
         opts: OptimizeOptions,
     },
+    InspectAccessibility {
+        generation: u64,
+    },
+    ApplyAccessibilityFixes {
+        generation: u64,
+        title: Option<String>,
+        language: Option<String>,
+        mark_tagged: bool,
+        set_tab_order: bool,
+        figure_alt: Option<String>,
+    },
     Shutdown,
 }
 
@@ -658,6 +670,10 @@ pub enum WorkerEvent {
         generation: u64,
         before_bytes: u64,
         after_bytes: u64,
+    },
+    AccessibilityInspected {
+        generation: u64,
+        report: AccessibilityReport,
     },
     OperationFailed {
         generation: u64,
@@ -4653,6 +4669,57 @@ impl<'a> SessionState<'a> {
                                 pdfa_checks,
                             });
                         }
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::InspectAccessibility { generation } => {
+                if let Ok(bytes) = self.snapshot_document_bytes(generation) {
+                    self.emit(WorkerEvent::AccessibilityInspected {
+                        generation,
+                        report: inspect_accessibility(&bytes),
+                    });
+                }
+            }
+            WorkerCommand::ApplyAccessibilityFixes {
+                generation,
+                title,
+                language,
+                mark_tagged,
+                set_tab_order,
+                figure_alt,
+            } => {
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                match apply_accessibility_fixes(
+                    &before,
+                    title.as_deref(),
+                    language.as_deref(),
+                    mark_tagged,
+                    set_tab_order,
+                    figure_alt.as_deref(),
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|after| {
+                    self.reload_document_from_bytes(generation, after.clone())
+                        .map(|summary| (summary, after))
+                }) {
+                    Ok((summary, after)) => {
+                        let report = inspect_accessibility(&after);
+                        self.emit(WorkerEvent::DocumentStructureUpdated {
+                            generation,
+                            summary,
+                            before_bytes: Arc::from(before),
+                            after_bytes: Arc::from(after),
+                            label: "Fix Accessibility Tags".to_string(),
+                            record_history: true,
+                        });
+                        self.emit(WorkerEvent::AccessibilityInspected { generation, report });
                     }
                     Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
                 }
