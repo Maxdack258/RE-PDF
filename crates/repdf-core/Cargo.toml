@@ -11,6 +11,7 @@ description = "Engine-agnostic PDF domain logic, PDFium loader, lopdf surgery, a
 [dependencies]
 chrono.workspace = true
 fontdb.workspace = true
+getrandom.workspace = true
 image.workspace = true
 lopdf.workspace = true
 pdfium-render.workspace = true

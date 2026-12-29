@@ -14,14 +14,15 @@
   - Author Highlight, Underline, Strikeout, Sticky Note, Rectangle, Arrow, and Freehand Ink annotations with explicit `/AP /N` appearance streams.
   - **True stream-level security redaction** purging intersecting text glyphs, vector paths, annotations, and raster image pixels before burning the permanent fill rectangle.
   - **Zero-bloat offline Windows OCR** via `Windows.Media.Ocr` embedding an invisible searchable `3 Tr` text layer with 0 MB of bundled third-party OCR binaries.
+- **Protect, Layers, Attachments, Digital Signatures & Batch Redaction (Phase 7):** AES-256 / AES-128 / RC4-128 password protection & granular permissions (or remove security), Optional Content **Layers** (`OCG`) live toggle, Embedded **Attachments** (list/add/extract/delete), Digital Signature (`/FT /Sig`) ByteRange inspection, and pattern/word-list batch redaction (Emails, Phones, SSNs, Luhn-checked Card #s, URLs, IPv4, custom words) with post-redaction leak verification.
 - **Multi-Document Tabs, Search & Navigation (Phase 6):** Horizontal tab strip (dirty dot, right-click *Close* / *Reopen Closed Tab* / *Reveal in File Explorer*), `Ctrl+F` / `F3` / `Shift+F3` full-text search with highlight overlays, `Ctrl+C` reading-order page copy, searchable nested Bookmarks / Outline tree, ISO `/PageLabels` (`i, ii, 1, 2…`), **Continuous / Single / Two-Up** layouts, **Read Mode** (`F11`), **`Ctrl+K` Command Palette**, unsaved-changes close prompt, and 60-second atomic crash recovery (`%APPDATA%\RE-PDF\recovery`).
 - **Safe Non-Destructive Workflow:** Two-Stage Atomic Save Pipeline (`<file>.repdf.tmp` → verify → replace) with a **lossless surgical `lopdf` content-stream patcher** (preserves CMYK, `/OC BMC`, `W n` clips, `TJ` kerning, `Tr`, and subset fonts with `/Widths` + `/CharSet` missing-glyph detection), **Save & Optimize** (prune + renumber + Flate compression), and deterministic Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
 - **Integrated Frameless Workspace:** Soft dark-grey default theme with Sun/Moon toggle to the warm editorial light palette (`#F4F3EE`, `#FFFFFF`, `#B1ADA1`, `#2A2825`, `#C15F3C`).
 
 ## Installation (Windows x64)
 Download the latest release from [GitHub Releases](https://github.com/Maxdack258/RE-PDF/releases):
-- **Installer:** `RE-PDF-Setup-0.2.0-x64.exe` (includes optional `.pdf` *Open With* registration and desktop shortcut)
-- **Portable:** `RE-PDF-0.2.0-windows-x64-portable.zip` (extract and run `re-pdf.exe`)
+- **Installer:** `RE-PDF-Setup-0.3.0-x64.exe` (includes optional `.pdf` *Open With* registration and desktop shortcut)
+- **Portable:** `RE-PDF-0.3.0-windows-x64-portable.zip` (extract and run `re-pdf.exe`)
 
 ## Building Locally (Windows)
 ```powershell

@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["RE PDF Contributors"]
@@ -25,6 +25,7 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "system_fonts",
 ] }
 fontdb = "0.24.0"
+getrandom = "0.4.4"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 lopdf = "0.48.0"
 pdfium-render = { version = "0.9.8", default-features = false, features = [

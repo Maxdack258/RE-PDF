@@ -122,6 +122,11 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: "tools.forms", label: "Forms: Fill & Flatten AcroForms", category: "Tools", shortcut: "" },
     PaletteCommand { id: "tools.signatures", label: "Signatures: Open Signature Vault", category: "Tools", shortcut: "" },
     PaletteCommand { id: "tools.ocr", label: "OCR: Run Offline Windows OCR", category: "Tools", shortcut: "" },
+    PaletteCommand { id: "tools.security", label: "Security: Passwords & AES-256 Encryption", category: "Protect", shortcut: "" },
+    PaletteCommand { id: "tools.layers", label: "Layers: Toggle Optional Content Groups", category: "Protect", shortcut: "" },
+    PaletteCommand { id: "tools.attachments", label: "Attachments: Manage Embedded Files", category: "Protect", shortcut: "" },
+    PaletteCommand { id: "tools.digisigs", label: "Digital Signatures: Inspect & Verify", category: "Protect", shortcut: "" },
+    PaletteCommand { id: "tools.batch_redact", label: "Redact: Pattern & Word-List Batch Scan", category: "Protect", shortcut: "" },
 ];
 
 /// Filters palette commands by case-insensitive substring match against label, category, or id.

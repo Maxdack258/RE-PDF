@@ -5,14 +5,18 @@
 //! not safe for concurrent multi-threaded mutation.
 
 pub mod annotations;
+pub mod attachments;
+pub mod batch_redact;
 pub mod cache;
 pub mod coords;
+pub mod digisig;
 pub mod document;
 pub mod error;
 pub mod fixtures;
 pub mod fonts;
 pub mod forms;
 pub mod history;
+pub mod layers;
 pub mod metadata;
 pub mod navigation;
 pub mod ocr;
@@ -20,17 +24,25 @@ pub mod pages;
 pub mod pdfium_loader;
 pub mod redaction;
 pub mod save;
+pub mod security;
 pub mod signatures;
 pub mod stream_patch;
 pub mod text;
 pub mod worker;
 
 pub use annotations::{NewAnnotation, add_annotation_to_bytes};
+pub use attachments::{
+    AttachmentInfo, add_attachment, delete_attachment, extract_attachment, list_attachments,
+};
+pub use batch_redact::{
+    RedactPatternKind, RedactionVerificationReport, find_sensitive_terms, verify_terms_absent,
+};
 pub use cache::{ByteBoundedLruCache, DEFAULT_PAGE_CACHE_BYTES, DEFAULT_THUMB_CACHE_BYTES};
 pub use coords::{
     AffineMatrix, HandleKind, PageCoordinateTransform, PdfRectPt, Point2D, ScreenRect, SnapGuide,
     SnapResult, compute_snap_guides, hit_test_topmost, resize_pdf_rect, select_in_marquee,
 };
+pub use digisig::{DigitalSignatureInfo, inspect_digital_signatures};
 pub use document::{
     DEFAULT_MAX_TEXTURE_SIDE, DocumentSummary, ImageCrop, LOGICAL_PX_PER_PT,
     MAX_SINGLE_PAGE_BYTES, MAX_ZOOM, MIN_ZOOM, PageMetrics, PageObjectKind, PageObjectSummary,
@@ -48,6 +60,7 @@ pub use forms::{
     inspect_form_fields,
 };
 pub use history::{Command, DocumentCommand, HistoryStack};
+pub use layers::{LayerInfo, inspect_layers, set_layer_visibility};
 pub use metadata::{
     DiffKind, MetadataDiffEntry, MetadataDocument, MetadataMutation, PdfDate, PrivacyAuditReport,
     PrivacyRiskLevel, STANDARD_INFO_KEYS, TrappedValue, apply_metadata_to_doc, audit_privacy_risks,
@@ -74,6 +87,10 @@ pub use redaction::{
     RedactionMark, RedactionSummary, apply_redactions, verify_redacted_text_absent,
 };
 pub use save::{Stage2SaveOptions, atomic_temp_path, commit_stage2_atomic};
+pub use security::{
+    EncryptionMode, SecuritySettings, SecuritySummary, apply_security_settings, inspect_security,
+    remove_security,
+};
 pub use signatures::{
     SavedSignature, default_signature_vault_dir, delete_signature, list_signatures,
     rasterize_signature_strokes, save_signature_png,

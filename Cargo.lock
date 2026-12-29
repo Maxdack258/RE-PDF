@@ -2786,10 +2786,11 @@ dependencies = [
 
 [[package]]
 name = "repdf-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "fontdb",
+ "getrandom",
  "image",
  "lopdf",
  "pdfium-render",
@@ -2801,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "repdf-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "eframe",

@@ -68,6 +68,13 @@ pub enum PagePatchOp {
     DeleteOriginalText { orig: OriginalObjMeta },
     /// Remove an original image `Do` operator.
     DeleteOriginalImage { orig: OriginalObjMeta },
+    /// Remove an original Form XObject `Do` operator (e.g. `/Fm0`).
+    DeleteOriginalForm { orig: OriginalObjMeta },
+    /// Wrap an original Form XObject `Do` operator inside `q <delta> cm /Name Do Q`.
+    TransformOriginalForm {
+        orig: OriginalObjMeta,
+        delta_matrix: AffineMatrix,
+    },
     /// Append an RGBA image (with lossless RGB + optional `/SMask` alpha) in an isolated `q ... Q`.
     AppendImage {
         matrix: AffineMatrix,
@@ -385,6 +392,12 @@ struct ScannedImageOp {
     bounds_pt: PdfRectPt,
 }
 
+struct ScannedFormOp {
+    op_index: usize,
+    name: Vec<u8>,
+    bounds_pt: PdfRectPt,
+}
+
 fn read_inherited_resources(doc: &Document, page_id: ObjectId) -> Dictionary {
     let mut cur = Some(page_id);
     while let Some(id) = cur {
@@ -512,8 +525,12 @@ fn build_font_encodings(
     (encodings, base_fonts)
 }
 
-fn collect_image_xobject_names(doc: &Document, resources: &Dictionary) -> HashSet<Vec<u8>> {
-    let mut out = HashSet::new();
+fn collect_xobject_kinds(
+    doc: &Document,
+    resources: &Dictionary,
+) -> (HashSet<Vec<u8>>, HashMap<Vec<u8>, PdfRectPt>) {
+    let mut images = HashSet::new();
+    let mut forms = HashMap::new();
     let xobjs = resolve_subdict(doc, resources, b"XObject");
     for (name, val) in xobjs.iter() {
         let dict = match val {
@@ -524,13 +541,35 @@ fn collect_image_xobject_names(doc: &Document, resources: &Dictionary) -> HashSe
             }),
             _ => None,
         };
-        if let Some(d) = dict
-            && d.get(b"Subtype").and_then(|o| o.as_name()).ok() == Some(b"Image")
-        {
-            out.insert(name.clone());
+        let Some(d) = dict else {
+            continue;
+        };
+        match d.get(b"Subtype").and_then(|o| o.as_name()).ok() {
+            Some(b"Image") => {
+                images.insert(name.clone());
+            }
+            Some(b"Form") => {
+                let bbox = d
+                    .get(b"BBox")
+                    .ok()
+                    .and_then(|o| o.as_array().ok())
+                    .filter(|a| a.len() >= 4)
+                    .map(|a| {
+                        PdfRectPt::new(
+                            obj_num(&a[0]),
+                            obj_num(&a[1]),
+                            obj_num(&a[2]),
+                            obj_num(&a[3]),
+                        )
+                        .normalized()
+                    })
+                    .unwrap_or_else(|| PdfRectPt::new(0.0, 0.0, 0.0, 0.0));
+                forms.insert(name.clone(), bbox);
+            }
+            _ => {}
         }
     }
-    out
+    (images, forms)
 }
 
 fn extract_raw_bytes_from_text_operand(obj: &Object, out: &mut Vec<u8>) {
@@ -554,13 +593,15 @@ fn scan_content_ops(
     ops: &[Operation],
     font_encodings: &HashMap<Vec<u8>, FontEncodingMap>,
     image_names: &HashSet<Vec<u8>>,
-) -> (Vec<ScannedTextOp>, Vec<ScannedImageOp>, i32) {
+    form_bboxes: &HashMap<Vec<u8>, PdfRectPt>,
+) -> (Vec<ScannedTextOp>, Vec<ScannedImageOp>, Vec<ScannedFormOp>, i32) {
     let mut stack: Vec<WalkState> = Vec::new();
     let mut state = WalkState::default();
     let mut tm = AffineMatrix::IDENTITY;
     let mut tlm = AffineMatrix::IDENTITY;
     let mut text_ops = Vec::new();
     let mut image_ops = Vec::new();
+    let mut form_ops = Vec::new();
     let mut q_depth: i32 = 0;
 
     for (idx, op) in ops.iter().enumerate() {
@@ -657,30 +698,72 @@ fn scan_content_ops(
                 });
             }
             "Do" if !op.operands.is_empty() => {
-                if let Ok(nm) = op.operands[0].as_name()
-                    && image_names.contains(nm)
-                {
-                    let corners = [
-                        state.ctm.transform_point(Point2D::new(0.0, 0.0)),
-                        state.ctm.transform_point(Point2D::new(1.0, 0.0)),
-                        state.ctm.transform_point(Point2D::new(0.0, 1.0)),
-                        state.ctm.transform_point(Point2D::new(1.0, 1.0)),
-                    ];
-                    let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
-                    let max_x = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
-                    let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
-                    let max_y = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
-                    image_ops.push(ScannedImageOp {
-                        op_index: idx,
-                        bounds_pt: PdfRectPt::new(min_x, min_y, max_x, max_y),
-                    });
+                if let Ok(nm) = op.operands[0].as_name() {
+                    if image_names.contains(nm) {
+                        let corners = [
+                            state.ctm.transform_point(Point2D::new(0.0, 0.0)),
+                            state.ctm.transform_point(Point2D::new(1.0, 0.0)),
+                            state.ctm.transform_point(Point2D::new(0.0, 1.0)),
+                            state.ctm.transform_point(Point2D::new(1.0, 1.0)),
+                        ];
+                        let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+                        let max_x = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+                        let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                        let max_y = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                        image_ops.push(ScannedImageOp {
+                            op_index: idx,
+                            bounds_pt: PdfRectPt::new(min_x, min_y, max_x, max_y),
+                        });
+                    } else if let Some(bbox) = form_bboxes.get(nm) {
+                        let corners = [
+                            state.ctm.transform_point(Point2D::new(bbox.left, bbox.bottom)),
+                            state.ctm.transform_point(Point2D::new(bbox.right, bbox.bottom)),
+                            state.ctm.transform_point(Point2D::new(bbox.left, bbox.top)),
+                            state.ctm.transform_point(Point2D::new(bbox.right, bbox.top)),
+                        ];
+                        let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+                        let max_x = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+                        let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                        let max_y = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                        form_ops.push(ScannedFormOp {
+                            op_index: idx,
+                            name: nm.to_vec(),
+                            bounds_pt: PdfRectPt::new(min_x, min_y, max_x, max_y),
+                        });
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    (text_ops, image_ops, q_depth)
+    (text_ops, image_ops, form_ops, q_depth)
+}
+
+fn find_matching_form_op<'a>(
+    scanned: &'a [ScannedFormOp],
+    claimed: &HashSet<usize>,
+    target_bounds: PdfRectPt,
+) -> Option<&'a ScannedFormOp> {
+    if scanned.len() == 1 && !claimed.contains(&scanned[0].op_index) {
+        return Some(&scanned[0]);
+    }
+    let tb = target_bounds.normalized();
+    let mut best: Option<(&ScannedFormOp, f32)> = None;
+    for item in scanned {
+        if claimed.contains(&item.op_index) {
+            continue;
+        }
+        let sb = item.bounds_pt.normalized();
+        let err = (sb.left - tb.left).abs()
+            + (sb.bottom - tb.bottom).abs()
+            + (sb.right - tb.right).abs()
+            + (sb.top - tb.top).abs();
+        if err <= 20.0 && best.is_none_or(|(_, be)| err < be) {
+            best = Some((item, err));
+        }
+    }
+    best.map(|(item, _)| item)
 }
 
 fn find_matching_text_op<'a>(
@@ -1065,7 +1148,7 @@ pub fn apply_stream_patches(
 
         let mut resources = read_inherited_resources(&doc, page_id);
         let (font_encodings, base_fonts) = build_font_encodings(&doc, &resources);
-        let image_names = collect_image_xobject_names(&doc, &resources);
+        let (image_names, form_bboxes) = collect_xobject_kinds(&doc, &resources);
         let mut xobj_dict = resolve_subdict(&doc, &resources, b"XObject");
         let mut font_dict = resolve_subdict(&doc, &resources, b"Font");
         let mut gs_dict = resolve_subdict(&doc, &resources, b"ExtGState");
@@ -1081,10 +1164,11 @@ pub fn apply_stream_patches(
                 patch.page_index + 1
             )
         })?;
-        let (scanned_text, scanned_images, final_q_depth) =
-            scan_content_ops(&decoded.operations, &font_encodings, &image_names);
+        let (scanned_text, scanned_images, scanned_forms, final_q_depth) =
+            scan_content_ops(&decoded.operations, &font_encodings, &image_names, &form_bboxes);
 
         let mut claimed_ops: HashSet<usize> = HashSet::new();
+        let mut expanded_ops: HashMap<usize, Vec<Operation>> = HashMap::new();
         let mut overlay_ops: Vec<Operation> = Vec::new();
         let mut modified_original = false;
 
@@ -1212,6 +1296,50 @@ pub fn apply_stream_patches(
                     decoded.operations[matched.op_index] = Operation::new("n", vec![]);
                     modified_original = true;
                 }
+                PagePatchOp::DeleteOriginalForm { orig } => {
+                    let Some(matched) =
+                        find_matching_form_op(&scanned_forms, &claimed_ops, orig.bounds_pt)
+                    else {
+                        return Err(format!(
+                            "Could not uniquely locate original Form XObject on page {}",
+                            patch.page_index + 1
+                        ));
+                    };
+                    claimed_ops.insert(matched.op_index);
+                    decoded.operations[matched.op_index] = Operation::new("n", vec![]);
+                    modified_original = true;
+                }
+                PagePatchOp::TransformOriginalForm { orig, delta_matrix } => {
+                    let Some(matched) =
+                        find_matching_form_op(&scanned_forms, &claimed_ops, orig.bounds_pt)
+                    else {
+                        return Err(format!(
+                            "Could not uniquely locate original Form XObject on page {}",
+                            patch.page_index + 1
+                        ));
+                    };
+                    claimed_ops.insert(matched.op_index);
+                    expanded_ops.insert(
+                        matched.op_index,
+                        vec![
+                            Operation::new("q", vec![]),
+                            Operation::new(
+                                "cm",
+                                vec![
+                                    f_obj(delta_matrix.a),
+                                    f_obj(delta_matrix.b),
+                                    f_obj(delta_matrix.c),
+                                    f_obj(delta_matrix.d),
+                                    f_obj(delta_matrix.e),
+                                    f_obj(delta_matrix.f),
+                                ],
+                            ),
+                            Operation::new("Do", vec![Object::Name(matched.name.clone())]),
+                            Operation::new("Q", vec![]),
+                        ],
+                    );
+                    modified_original = true;
+                }
                 PagePatchOp::AppendImage {
                     matrix,
                     rgba,
@@ -1275,12 +1403,26 @@ pub fn apply_stream_patches(
             continue;
         }
 
-        let mut final_ops = if overlay_ops.is_empty() {
+        let patched_ops = if expanded_ops.is_empty() {
             decoded.operations
         } else {
-            let mut combined = Vec::with_capacity(decoded.operations.len() + overlay_ops.len() + 4);
+            let mut out = Vec::with_capacity(decoded.operations.len() + expanded_ops.len() * 3);
+            for (idx, op) in decoded.operations.into_iter().enumerate() {
+                if let Some(repl) = expanded_ops.remove(&idx) {
+                    out.extend(repl);
+                } else {
+                    out.push(op);
+                }
+            }
+            out
+        };
+
+        let mut final_ops = if overlay_ops.is_empty() {
+            patched_ops
+        } else {
+            let mut combined = Vec::with_capacity(patched_ops.len() + overlay_ops.len() + 4);
             combined.push(Operation::new("q", vec![]));
-            combined.extend(decoded.operations);
+            combined.extend(patched_ops);
             for _ in 0..=final_q_depth.max(0) {
                 combined.push(Operation::new("Q", vec![]));
             }

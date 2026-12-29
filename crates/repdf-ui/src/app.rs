@@ -14,6 +14,7 @@ use crate::phase6_ui::{
     render_bookmarks_panel, render_close_confirm_modal, render_command_palette, render_find_bar,
     render_recovery_modal, render_tab_strip, reveal_in_explorer,
 };
+use crate::phase7_ui::{Phase7Action, Phase7ModalTab, Phase7UiState, render_phase7_modal};
 use crate::text_ui::{
     ActiveTextEdit, TextEditAction, TextEditorState, render_inline_text_editor,
     render_text_inspector_section,
@@ -224,6 +225,7 @@ pub struct RePdfApp {
 
     // Phase 6 Tabs, Search, Bookmarks, Page Labels, Layouts, Command Palette & Recovery.
     phase6_ui: Phase6UiState,
+    phase7_ui: Phase7UiState,
     force_close_window: bool,
     opening_for_existing_tab: bool,
     last_canvas_viewport_rect: Rect,
@@ -309,6 +311,7 @@ impl RePdfApp {
             phase5_ui: Phase5UiState::default(),
             phase5_drag: None,
             phase6_ui: Phase6UiState::default(),
+            phase7_ui: Phase7UiState::default(),
             force_close_window: false,
             opening_for_existing_tab: false,
             last_canvas_viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0)),
@@ -1001,6 +1004,56 @@ impl RePdfApp {
                         }
                     }
                 }
+                WorkerEvent::Phase7Inspected {
+                    generation,
+                    security,
+                    layers,
+                    attachments,
+                    signatures,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    self.phase7_ui.security_summary = security;
+                    self.phase7_ui.layers = layers;
+                    self.phase7_ui.attachments = attachments;
+                    self.phase7_ui.signatures = signatures;
+                }
+                WorkerEvent::AttachmentExtracted {
+                    generation,
+                    name,
+                    path,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    self.show_toast(ctx, format!("Saved attachment `{name}` to {}", path.display()));
+                }
+                WorkerEvent::BatchRedactionCompleted {
+                    generation,
+                    summary,
+                    report,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    let msg = if report.total_checked == 0 {
+                        "No matching sensitive patterns found".to_string()
+                    } else if report.is_clean() {
+                        format!(
+                            "Batch redacted {} mark(s); verified 0 leaks",
+                            summary.marks_applied
+                        )
+                    } else {
+                        format!(
+                            "Redacted {} mark(s); {} term(s) still detected",
+                            summary.marks_applied,
+                            report.leaked_terms.len()
+                        )
+                    };
+                    self.phase7_ui.last_verify_report = Some(report);
+                    self.show_toast(ctx, msg);
+                }
                 WorkerEvent::OperationFailed { generation, message } => {
                     if generation != self.doc_generation {
                         continue;
@@ -1330,6 +1383,11 @@ impl RePdfApp {
             "tools.ocr" => {
                 self.handle_phase5_action(Phase5Action::RunOcrCurrentPage);
             }
+            "tools.security" => self.open_phase7_modal(Phase7ModalTab::Security),
+            "tools.layers" => self.open_phase7_modal(Phase7ModalTab::Layers),
+            "tools.attachments" => self.open_phase7_modal(Phase7ModalTab::Attachments),
+            "tools.digisigs" => self.open_phase7_modal(Phase7ModalTab::Signatures),
+            "tools.batch_redact" => self.open_phase7_modal(Phase7ModalTab::BatchRedact),
             _ => {}
         }
     }
@@ -1424,6 +1482,95 @@ impl RePdfApp {
                 self.phase6_ui.close_confirm = None;
                 self.phase6_ui.pending_tab_close = None;
                 self.phase6_ui.pending_quit_after_save = false;
+            }
+        }
+    }
+
+    fn open_phase7_modal(&mut self, tab: Phase7ModalTab) {
+        self.phase7_ui.open = true;
+        self.phase7_ui.active_tab = tab;
+        if self.document.is_some()
+            && let Some(worker) = self.worker.as_ref()
+        {
+            let _ = worker.send(WorkerCommand::InspectPhase7 {
+                generation: self.doc_generation,
+            });
+        }
+    }
+
+    fn handle_phase7_action(&mut self, action: Phase7Action) {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        let generation = self.doc_generation;
+        match action {
+            Phase7Action::Refresh => {
+                let _ = worker.send(WorkerCommand::InspectPhase7 { generation });
+            }
+            Phase7Action::ApplySecurity(settings) => {
+                let _ = worker.send(WorkerCommand::ApplySecurity {
+                    generation,
+                    settings,
+                });
+            }
+            Phase7Action::RemoveSecurity(password) => {
+                let _ = worker.send(WorkerCommand::RemoveSecurity {
+                    generation,
+                    password,
+                });
+            }
+            Phase7Action::ToggleLayer { id, visible } => {
+                let _ = worker.send(WorkerCommand::ToggleLayer {
+                    generation,
+                    layer_id: id,
+                    visible,
+                });
+            }
+            Phase7Action::AddAttachmentPickFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Attach File to PDF")
+                    .pick_file()
+                    && let Ok(data) = std::fs::read(&path)
+                {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "attachment.bin".to_string());
+                    let _ = worker.send(WorkerCommand::AddAttachment {
+                        generation,
+                        name,
+                        data,
+                        description: None,
+                    });
+                }
+            }
+            Phase7Action::ExtractAttachmentPickDest(name) => {
+                if let Some(target_path) = rfd::FileDialog::new()
+                    .set_title("Save Embedded Attachment")
+                    .set_file_name(&name)
+                    .save_file()
+                {
+                    let _ = worker.send(WorkerCommand::ExtractAttachment {
+                        generation,
+                        name,
+                        target_path,
+                    });
+                }
+            }
+            Phase7Action::DeleteAttachment(name) => {
+                let _ = worker.send(WorkerCommand::DeleteAttachment { generation, name });
+            }
+            Phase7Action::RunBatchRedact {
+                patterns,
+                custom_words,
+                fill_rgb,
+            } => {
+                let _ = worker.send(WorkerCommand::ScanAndRedactPatterns {
+                    generation,
+                    patterns,
+                    custom_words,
+                    fill_rgb,
+                });
             }
         }
     }
@@ -3249,6 +3396,14 @@ impl RePdfApp {
                         self.phase6_ui.palette_selected = 0;
                     }
 
+                    if ui
+                        .add_enabled(has_doc, egui::Button::new("Protect"))
+                        .on_hover_text("Security (AES-256), Layers, Attachments, Signatures & Batch Redact")
+                        .clicked()
+                    {
+                        self.open_phase7_modal(Phase7ModalTab::Security);
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if theme::panel_toggle_button(
                             ui,
@@ -4881,10 +5036,11 @@ impl RePdfApp {
                         PageCoordinateTransform::new(page.crop_box, page.rotation_degrees, srect);
                     let ptr_pdf = xform.screen_to_pdf(Point2D::new(pos.x, pos.y));
                     let objs = self.page_objects.get(&page_idx).cloned().unwrap_or_default();
-                    let rects: Vec<PdfRectPt> = objs.iter().map(|o| o.bounds_pt).collect();
                     let tol_pt = 4.0 / xform.scale();
+                    let page_area = (page.crop_box.width() * page.crop_box.height()).max(1.0);
+                    let alt_held = ctx.input(|i| i.modifiers.alt);
 
-                    if let Some(hit_idx) = hit_test_topmost(&rects, ptr_pdf, tol_pt) {
+                    if let Some(hit_idx) = hit_test_selectable_object(&objs, ptr_pdf, tol_pt, page_area, alt_held) {
                         if shift_held && self.selected_page == Some(page_idx) {
                             if !self.selected_objects.insert(hit_idx) {
                                 self.selected_objects.remove(&hit_idx);
@@ -4943,8 +5099,9 @@ impl RePdfApp {
                 && self.drag_action.is_none()
             {
                 let ptr_pdf = xform.screen_to_pdf(Point2D::new(pos.x, pos.y));
-                let rects: Vec<PdfRectPt> = objs.iter().map(|o| o.bounds_pt).collect();
-                if let Some(hover_idx) = hit_test_topmost(&rects, ptr_pdf, 2.0 / xform.scale())
+                let page_area = (page.crop_box.width() * page.crop_box.height()).max(1.0);
+                let alt_held = ctx.input(|i| i.modifiers.alt);
+                if let Some(hover_idx) = hit_test_selectable_object(objs, ptr_pdf, 2.0 / xform.scale(), page_area, alt_held)
                     && !self.selected_objects.contains(&hover_idx)
                     && let Some(hover_obj) = objs.get(hover_idx)
                 {
@@ -5424,6 +5581,11 @@ impl eframe::App for RePdfApp {
         if let Some(p5_act) = render_signature_vault_modal(&ctx, pal, &mut self.phase5_ui) {
             self.handle_phase5_action(p5_act);
         }
+        if let Some(p7_act) =
+            render_phase7_modal(&ctx, pal, &mut self.phase7_ui, self.document.is_some())
+        {
+            self.handle_phase7_action(p7_act);
+        }
         self.handle_frameless_resize_edges(&ctx);
     }
 }
@@ -5492,6 +5654,48 @@ fn build_text_blocks_from_objects(objects: &[PageObjectSummary]) -> Vec<TextBloc
         .map(|o| o.bounds_pt)
         .collect();
     cluster_text_runs_with_paths(&runs, &path_bounds)
+}
+
+fn hit_test_selectable_object(
+    objs: &[PageObjectSummary],
+    point: Point2D,
+    tol_pt: f32,
+    page_area: f32,
+    allow_full_page_form: bool,
+) -> Option<usize> {
+    // Pass 1: prefer foreground Text & Image objects so clicking near borders/crop marks
+    // never accidentally drags a full-page Form XObject (e.g. `/Fm0`).
+    let fg: Vec<(usize, PdfRectPt)> = objs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| matches!(o.kind, PageObjectKind::Text | PageObjectKind::Image))
+        .map(|(i, o)| (i, o.bounds_pt))
+        .collect();
+    let fg_rects: Vec<PdfRectPt> = fg.iter().map(|(_, r)| *r).collect();
+    if let Some(local) = hit_test_topmost(&fg_rects, point, tol_pt) {
+        return Some(fg[local].0);
+    }
+
+    // Pass 2: smaller Path / Form / Shading objects; skip full-page overlays unless Alt is held.
+    let bg: Vec<(usize, PdfRectPt)> = objs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            if matches!(o.kind, PageObjectKind::Text | PageObjectKind::Image) {
+                return false;
+            }
+            if !allow_full_page_form && o.kind == PageObjectKind::XObjectForm {
+                let area = o.bounds_pt.width() * o.bounds_pt.height();
+                if area >= page_area * 0.70 {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|(i, o)| (i, o.bounds_pt))
+        .collect();
+    let bg_rects: Vec<PdfRectPt> = bg.iter().map(|(_, r)| *r).collect();
+    hit_test_topmost(&bg_rects, point, tol_pt).map(|local| bg[local].0)
 }
 
 fn load_embedded_texture(

@@ -10,7 +10,14 @@
 //! and guaranteeing pixel-exact Undo/Redo.
 
 use crate::annotations::{NewAnnotation, add_annotation_to_bytes};
+use crate::attachments::{
+    AttachmentInfo, add_attachment, delete_attachment, extract_attachment, list_attachments,
+};
+use crate::batch_redact::{
+    RedactPatternKind, RedactionVerificationReport, find_sensitive_terms, verify_terms_absent,
+};
 use crate::coords::{AffineMatrix, PdfRectPt, Point2D};
+use crate::digisig::{DigitalSignatureInfo, inspect_digital_signatures};
 use crate::document::{
     DocumentSummary, ImageCrop, PageMetrics, PageObjectKind, PageObjectSummary, RenderKind,
 };
@@ -22,6 +29,7 @@ use crate::fonts::{
 use crate::forms::{
     FormFieldInfo, FormFieldUpdate, apply_form_values, flatten_acroforms, inspect_form_fields,
 };
+use crate::layers::{LayerInfo, inspect_layers, set_layer_visibility};
 use crate::metadata::{MetadataDocument, MetadataMutation, read_metadata_from_bytes};
 use crate::navigation::{
     BookmarkNode, SearchHit, extract_bookmarks, make_search_snippet, resolve_page_labels,
@@ -31,6 +39,9 @@ use crate::pages::{PageOperation, apply_page_operation, extract_pages};
 use crate::pdfium_loader::{PdfiumSearchConfig, load_pdfium};
 use crate::redaction::{RedactionMark, RedactionSummary, apply_redactions};
 use crate::save::{Stage2SaveOptions, commit_stage2_atomic};
+use crate::security::{
+    SecuritySettings, SecuritySummary, apply_security_settings, inspect_security, remove_security,
+};
 use crate::stream_patch::{
     OriginalObjMeta, PagePatchOp, PageStreamPatch, PatchedTextPayload, apply_stream_patches,
     check_page_font_missing_chars,
@@ -260,6 +271,43 @@ pub enum WorkerCommand {
         generation: u64,
         request_id: u64,
     },
+    InspectPhase7 {
+        generation: u64,
+    },
+    ToggleLayer {
+        generation: u64,
+        layer_id: (u32, u16),
+        visible: bool,
+    },
+    AddAttachment {
+        generation: u64,
+        name: String,
+        data: Vec<u8>,
+        description: Option<String>,
+    },
+    DeleteAttachment {
+        generation: u64,
+        name: String,
+    },
+    ExtractAttachment {
+        generation: u64,
+        name: String,
+        target_path: PathBuf,
+    },
+    ApplySecurity {
+        generation: u64,
+        settings: SecuritySettings,
+    },
+    RemoveSecurity {
+        generation: u64,
+        password: String,
+    },
+    ScanAndRedactPatterns {
+        generation: u64,
+        patterns: Vec<RedactPatternKind>,
+        custom_words: Vec<String>,
+        fill_rgb: [u8; 3],
+    },
     Shutdown,
 }
 
@@ -412,6 +460,23 @@ pub enum WorkerEvent {
         generation: u64,
         request_id: u64,
         bytes: Arc<[u8]>,
+    },
+    Phase7Inspected {
+        generation: u64,
+        security: SecuritySummary,
+        layers: Vec<LayerInfo>,
+        attachments: Vec<AttachmentInfo>,
+        signatures: Vec<DigitalSignatureInfo>,
+    },
+    AttachmentExtracted {
+        generation: u64,
+        name: String,
+        path: PathBuf,
+    },
+    BatchRedactionCompleted {
+        generation: u64,
+        summary: RedactionSummary,
+        report: RedactionVerificationReport,
     },
     OperationFailed {
         generation: u64,
@@ -979,6 +1044,9 @@ impl<'a> SessionState<'a> {
                         PageObjectKind::Image => {
                             ops.push(PagePatchOp::DeleteOriginalImage { orig: orig.clone() });
                         }
+                        PageObjectKind::XObjectForm => {
+                            ops.push(PagePatchOp::DeleteOriginalForm { orig: orig.clone() });
+                        }
                         _ => return None,
                     },
                     Some(live_idx) => {
@@ -1042,6 +1110,24 @@ impl<'a> SessionState<'a> {
                                     opacity: opacity_override.unwrap_or(orig.opacity),
                                     preserve_original_font: true,
                                     use_in_place_style: false,
+                                });
+                            }
+                            PageObjectKind::XObjectForm => {
+                                let delta_matrix = invert_affine(orig.matrix)
+                                    .map(|inv| cur_matrix.then(inv))
+                                    .unwrap_or_else(|| {
+                                        AffineMatrix::new(
+                                            1.0,
+                                            0.0,
+                                            0.0,
+                                            1.0,
+                                            cur_matrix.e - orig.matrix.e,
+                                            cur_matrix.f - orig.matrix.f,
+                                        )
+                                    });
+                                ops.push(PagePatchOp::TransformOriginalForm {
+                                    orig: orig.clone(),
+                                    delta_matrix,
                                 });
                             }
                             _ => return None,
@@ -3516,6 +3602,338 @@ impl<'a> SessionState<'a> {
                     self.emit(WorkerEvent::OperationFailed { generation, message });
                 }
             },
+            WorkerCommand::InspectPhase7 { generation } => {
+                let raw_bytes = if self.active_password.is_none() {
+                    self.source_bytes.clone().or_else(|| {
+                        self.active_path
+                            .as_ref()
+                            .and_then(|p| std::fs::read(p).ok())
+                    })
+                } else {
+                    self.snapshot_document_bytes(generation).ok()
+                };
+                if let Some(bytes) = raw_bytes {
+                    self.emit(WorkerEvent::Phase7Inspected {
+                        generation,
+                        security: inspect_security(&bytes),
+                        layers: inspect_layers(&bytes),
+                        attachments: list_attachments(&bytes),
+                        signatures: inspect_digital_signatures(&bytes),
+                    });
+                } else {
+                    self.emit(WorkerEvent::OperationFailed {
+                        generation,
+                        message: "Could not read document bytes for security inspection.".to_string(),
+                    });
+                }
+            }
+            WorkerCommand::ToggleLayer {
+                generation,
+                layer_id,
+                visible,
+            } => {
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                match set_layer_visibility(&before, layer_id, visible)
+                    .map_err(|e| e.to_string())
+                    .and_then(|after| {
+                        self.reload_document_from_bytes(generation, after.clone())
+                            .map(|summary| (summary, after))
+                    }) {
+                    Ok((summary, after)) => {
+                        self.emit(WorkerEvent::DocumentStructureUpdated {
+                            generation,
+                            summary,
+                            before_bytes: Arc::from(before),
+                            after_bytes: Arc::from(after.clone()),
+                            label: "Toggle Layer".to_string(),
+                            record_history: true,
+                        });
+                        self.emit(WorkerEvent::Phase7Inspected {
+                            generation,
+                            security: inspect_security(&after),
+                            layers: inspect_layers(&after),
+                            attachments: list_attachments(&after),
+                            signatures: inspect_digital_signatures(&after),
+                        });
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::AddAttachment {
+                generation,
+                name,
+                data,
+                description,
+            } => {
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                match add_attachment(&before, &name, &data, description.as_deref())
+                    .map_err(|e| e.to_string())
+                    .and_then(|after| {
+                        self.reload_document_from_bytes(generation, after.clone())
+                            .map(|summary| (summary, after))
+                    }) {
+                    Ok((summary, after)) => {
+                        self.emit(WorkerEvent::DocumentStructureUpdated {
+                            generation,
+                            summary,
+                            before_bytes: Arc::from(before),
+                            after_bytes: Arc::from(after.clone()),
+                            label: format!("Attach `{name}`"),
+                            record_history: true,
+                        });
+                        self.emit(WorkerEvent::Phase7Inspected {
+                            generation,
+                            security: inspect_security(&after),
+                            layers: inspect_layers(&after),
+                            attachments: list_attachments(&after),
+                            signatures: inspect_digital_signatures(&after),
+                        });
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::DeleteAttachment { generation, name } => {
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                match delete_attachment(&before, &name)
+                    .map_err(|e| e.to_string())
+                    .and_then(|after| {
+                        self.reload_document_from_bytes(generation, after.clone())
+                            .map(|summary| (summary, after))
+                    }) {
+                    Ok((summary, after)) => {
+                        self.emit(WorkerEvent::DocumentStructureUpdated {
+                            generation,
+                            summary,
+                            before_bytes: Arc::from(before),
+                            after_bytes: Arc::from(after.clone()),
+                            label: format!("Remove attachment `{name}`"),
+                            record_history: true,
+                        });
+                        self.emit(WorkerEvent::Phase7Inspected {
+                            generation,
+                            security: inspect_security(&after),
+                            layers: inspect_layers(&after),
+                            attachments: list_attachments(&after),
+                            signatures: inspect_digital_signatures(&after),
+                        });
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::ExtractAttachment {
+                generation,
+                name,
+                target_path,
+            } => {
+                let res = self
+                    .snapshot_document_bytes(generation)
+                    .and_then(|b| extract_attachment(&b, &name).map_err(|e| e.to_string()))
+                    .and_then(|data| std::fs::write(&target_path, data).map_err(|e| e.to_string()));
+                match res {
+                    Ok(()) => self.emit(WorkerEvent::AttachmentExtracted {
+                        generation,
+                        name,
+                        path: target_path,
+                    }),
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::ApplySecurity {
+                generation,
+                settings,
+            } => {
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                let cur_pw = self.active_password.clone();
+                let new_pw = if !settings.owner_password.is_empty() {
+                    Some(settings.owner_password.clone())
+                } else {
+                    Some(settings.user_password.clone())
+                };
+                match apply_security_settings(&before, cur_pw.as_deref(), &settings)
+                    .map_err(|e| e.to_string())
+                {
+                    Ok(after) => {
+                        self.active_password = new_pw;
+                        match self.reload_document_from_bytes(generation, after.clone()) {
+                            Ok(summary) => {
+                                self.emit(WorkerEvent::DocumentStructureUpdated {
+                                    generation,
+                                    summary,
+                                    before_bytes: Arc::from(before),
+                                    after_bytes: Arc::from(after.clone()),
+                                    label: "Protect PDF".to_string(),
+                                    record_history: true,
+                                });
+                                self.emit(WorkerEvent::Phase7Inspected {
+                                    generation,
+                                    security: inspect_security(&after),
+                                    layers: inspect_layers(&after),
+                                    attachments: list_attachments(&after),
+                                    signatures: inspect_digital_signatures(&after),
+                                });
+                            }
+                            Err(message) => {
+                                self.emit(WorkerEvent::OperationFailed { generation, message });
+                            }
+                        }
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::RemoveSecurity {
+                generation,
+                password,
+            } => {
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                match remove_security(&before, &password).map_err(|e| e.to_string()) {
+                    Ok(after) => {
+                        self.active_password = None;
+                        match self.reload_document_from_bytes(generation, after.clone()) {
+                            Ok(summary) => {
+                                self.emit(WorkerEvent::DocumentStructureUpdated {
+                                    generation,
+                                    summary,
+                                    before_bytes: Arc::from(before),
+                                    after_bytes: Arc::from(after.clone()),
+                                    label: "Remove Security".to_string(),
+                                    record_history: true,
+                                });
+                                self.emit(WorkerEvent::Phase7Inspected {
+                                    generation,
+                                    security: inspect_security(&after),
+                                    layers: inspect_layers(&after),
+                                    attachments: list_attachments(&after),
+                                    signatures: inspect_digital_signatures(&after),
+                                });
+                            }
+                            Err(message) => {
+                                self.emit(WorkerEvent::OperationFailed { generation, message });
+                            }
+                        }
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
+            WorkerCommand::ScanAndRedactPatterns {
+                generation,
+                patterns,
+                custom_words,
+                fill_rgb,
+            } => {
+                let before = match self.snapshot_document_bytes(generation) {
+                    Ok(b) => b,
+                    Err(message) => {
+                        self.emit(WorkerEvent::OperationFailed { generation, message });
+                        return true;
+                    }
+                };
+                let (marks, matched_terms) = {
+                    let Some((doc_gen, doc)) = self.active_doc.as_ref() else {
+                        return true;
+                    };
+                    if *doc_gen != generation {
+                        return true;
+                    }
+                    let page_count = usize::try_from(doc.pages().len()).unwrap_or(0);
+                    let opts = PdfSearchOptions::new().match_case(false);
+                    let mut marks = Vec::new();
+                    let mut terms: Vec<String> = Vec::new();
+                    for page_index in 0..page_count {
+                        let Ok(pidx) = i32::try_from(page_index) else {
+                            continue;
+                        };
+                        let Ok(page) = doc.pages().get(pidx) else {
+                            continue;
+                        };
+                        let Ok(pt) = page.text() else {
+                            continue;
+                        };
+                        let full = pt.all();
+                        let found = find_sensitive_terms(&full, &patterns, &custom_words);
+                        for (term, _) in found {
+                            if !terms.contains(&term) {
+                                terms.push(term.clone());
+                            }
+                            for (_, rects) in collect_pdf_search_matches(&pt, &term, &opts, 200) {
+                                for r in rects {
+                                    marks.push(RedactionMark {
+                                        page_index,
+                                        rect_pt: r,
+                                        fill_rgb,
+                                        label: Some("REDACTED".to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    (marks, terms)
+                };
+                if marks.is_empty() {
+                    self.emit(WorkerEvent::BatchRedactionCompleted {
+                        generation,
+                        summary: RedactionSummary::default(),
+                        report: RedactionVerificationReport {
+                            total_checked: 0,
+                            leaked_terms: Vec::new(),
+                        },
+                    });
+                    return true;
+                }
+                match apply_redactions(&before, &marks)
+                    .map_err(|e| e.to_string())
+                    .and_then(|(after, summary)| {
+                        let report = verify_terms_absent(&after, &matched_terms);
+                        self.reload_document_from_bytes(generation, after.clone())
+                            .map(|doc_sum| (doc_sum, after, summary, report))
+                    }) {
+                    Ok((doc_sum, after, summary, report)) => {
+                        self.emit(WorkerEvent::BatchRedactionCompleted {
+                            generation,
+                            summary,
+                            report,
+                        });
+                        self.emit(WorkerEvent::DocumentStructureUpdated {
+                            generation,
+                            summary: doc_sum,
+                            before_bytes: Arc::from(before),
+                            after_bytes: Arc::from(after),
+                            label: "Batch Redact".to_string(),
+                            record_history: true,
+                        });
+                    }
+                    Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
+                }
+            }
         }
         true
     }
@@ -3624,6 +4042,22 @@ fn build_text_line_objects<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn invert_affine(m: AffineMatrix) -> Option<AffineMatrix> {
+    let det = m.a * m.d - m.b * m.c;
+    if det.abs() < 1e-6 || !det.is_finite() {
+        return None;
+    }
+    let inv = 1.0 / det;
+    Some(AffineMatrix::new(
+        m.d * inv,
+        -m.b * inv,
+        -m.c * inv,
+        m.a * inv,
+        (m.c * m.f - m.d * m.e) * inv,
+        (m.b * m.e - m.a * m.f) * inv,
+    ))
+}
+
 fn collect_pdf_search_matches(
     page_text: &pdfium_render::prelude::PdfPageText<'_>,
     query: &str,
