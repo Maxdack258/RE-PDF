@@ -304,7 +304,9 @@ pub fn build_print_ready_pdf(bytes: &[u8], settings: &PrintSettings) -> Result<V
     Ok(out)
 }
 
-/// Sends a PDF file to Windows' default print handler safely without unsafe FFI.
+/// Opens a print-ready PDF in the OS native print handler without unsafe FFI.
+/// - Windows: PowerShell `Start-Process -Verb Print`
+/// - macOS: opens in **Preview.app** where `Cmd+P` presents the native print dialog
 pub fn open_windows_print_dialog(pdf_path: &Path) -> Result<(), CoreError> {
     #[cfg(target_os = "windows")]
     {
@@ -326,9 +328,27 @@ pub fn open_windows_print_dialog(pdf_path: &Path) -> Result<(), CoreError> {
         })?;
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = pdf_path;
+        std::process::Command::new("open")
+            .args(["-a", "Preview"])
+            .arg(pdf_path)
+            .spawn()
+            .map_err(|source| CoreError::Io {
+                path: pdf_path.to_path_buf(),
+                source,
+            })?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(pdf_path)
+            .spawn()
+            .map_err(|source| CoreError::Io {
+                path: pdf_path.to_path_buf(),
+                source,
+            })?;
         Ok(())
     }
 }

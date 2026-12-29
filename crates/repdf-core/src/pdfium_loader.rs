@@ -115,6 +115,10 @@ pub fn candidate_pdfium_paths(config: &PdfiumSearchConfig) -> Vec<PathBuf> {
 
     if let Some(exe_dir) = &config.exe_dir {
         push_unique(exe_dir.join(&lib_name));
+        // Standard macOS `.app` bundle layout: RE PDF.app/Contents/Frameworks/libpdfium.dylib
+        if let Some(contents_dir) = exe_dir.parent() {
+            push_unique(contents_dir.join("Frameworks").join(&lib_name));
+        }
     }
 
     for dev_path in &config.dev_paths {
@@ -186,11 +190,12 @@ mod tests {
         };
 
         let candidates = candidate_pdfium_paths(&config);
-        assert_eq!(candidates.len(), 4, "duplicate exe_dir should be deduplicated");
+        assert_eq!(candidates.len(), 5, "duplicate exe_dir should be deduplicated (plus bundle Frameworks)");
         assert_eq!(candidates[0], PathBuf::from("explicit_dir").join(&lib_name));
         assert_eq!(candidates[1], PathBuf::from("env_dir/pdfium.dll"));
         assert_eq!(candidates[2], PathBuf::from("exe_dir").join(&lib_name));
-        assert_eq!(candidates[3], PathBuf::from("dev_dir").join(&lib_name));
+        assert_eq!(candidates[3], PathBuf::from("Frameworks").join(&lib_name));
+        assert_eq!(candidates[4], PathBuf::from("dev_dir").join(&lib_name));
     }
 
     #[test]
@@ -212,8 +217,20 @@ mod tests {
         };
 
         let message = err.to_string();
-        assert!(message.contains("pdfium.dll"), "message: {message}");
-        assert!(message.contains("fetch-pdfium.ps1"), "message: {message}");
+        let expected_lib = if cfg!(target_os = "macos") {
+            "libpdfium.dylib"
+        } else if cfg!(target_os = "windows") {
+            "pdfium.dll"
+        } else {
+            "libpdfium.so"
+        };
+        let expected_script = if cfg!(target_os = "windows") {
+            "fetch-pdfium.ps1"
+        } else {
+            "fetch-pdfium.sh"
+        };
+        assert!(message.contains(expected_lib), "message: {message}");
+        assert!(message.contains(expected_script), "message: {message}");
         assert!(message.contains(PDFIUM_DLL_ENV_VAR), "message: {message}");
         assert!(
             message.contains(&missing.display().to_string()),

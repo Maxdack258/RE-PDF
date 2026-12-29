@@ -122,7 +122,7 @@ pub use polish::{
     BatesOptions, HeaderFooterOptions, WatermarkOptions, apply_background_color,
     apply_bates_numbering, apply_headers_footers, apply_watermark,
 };
-pub use prefs::{AppPreferences, default_prefs_path, load_preferences, save_preferences};
+pub use prefs::{AppPreferences, app_data_dir, default_prefs_path, load_preferences, save_preferences};
 pub use printing::{
     PrintLayout, PrintSettings, PrintSizing, build_print_ready_pdf, compute_booklet_sheets,
     open_windows_print_dialog,

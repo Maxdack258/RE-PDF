@@ -1186,7 +1186,11 @@ impl RePdfApp {
                         continue;
                     }
                     let msg = if sent_to_printer {
-                        "Sent print-ready PDF to Windows print dialog".to_string()
+                        if cfg!(target_os = "macos") {
+                            "Opened print-ready PDF in Preview (Cmd+P to print)".to_string()
+                        } else {
+                            "Sent print-ready PDF to Windows print dialog".to_string()
+                        }
                     } else {
                         format!("Saved print-ready PDF to {}", path.display())
                     };
@@ -3765,33 +3769,38 @@ impl RePdfApp {
                         ctx.request_repaint();
                     }
 
-                    if theme::window_caption_button(ui, p, CaptionButtonKind::Minimize, "Minimize")
-                        .clicked()
-                    {
-                        self.transition_repaints = 4;
-                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                    }
-                    let max_kind = if is_maximized {
-                        CaptionButtonKind::Restore
-                    } else {
-                        CaptionButtonKind::Maximize
-                    };
-                    let max_tip = if is_maximized { "Restore" } else { "Maximize" };
-                    if theme::window_caption_button(ui, p, max_kind, max_tip).clicked() {
-                        self.transition_repaints = 4;
-                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
-                        ctx.request_repaint();
-                    }
-                    if theme::window_caption_button(ui, p, CaptionButtonKind::Close, "Close")
-                        .clicked()
-                    {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    if !cfg!(target_os = "macos") {
+                        if theme::window_caption_button(ui, p, CaptionButtonKind::Minimize, "Minimize")
+                            .clicked()
+                        {
+                            self.transition_repaints = 4;
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
+                        let max_kind = if is_maximized {
+                            CaptionButtonKind::Restore
+                        } else {
+                            CaptionButtonKind::Maximize
+                        };
+                        let max_tip = if is_maximized { "Restore" } else { "Maximize" };
+                        if theme::window_caption_button(ui, p, max_kind, max_tip).clicked() {
+                            self.transition_repaints = 4;
+                            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                            ctx.request_repaint();
+                        }
+                        if theme::window_caption_button(ui, p, CaptionButtonKind::Close, "Close")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
                     }
                 });
             });
     }
 
     fn handle_frameless_resize_edges(&self, ctx: &egui::Context) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         if is_maximized {
             return;
@@ -5131,7 +5140,7 @@ impl RePdfApp {
                         ui.label(RichText::new("RE PDF").heading().strong().color(p.text_ink));
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Lightweight, edit-first PDF workspace for Windows")
+                            RichText::new("Lightweight, edit-first PDF workspace for Windows & macOS")
                                 .color(p.text_muted),
                         );
                         ui.add_space(18.0);

@@ -36,13 +36,41 @@ impl Default for AppPreferences {
     }
 }
 
-/// Returns `%APPDATA%\RE-PDF\prefs.ini` (falling back to temp dir if `APPDATA` is unset).
+/// Returns the platform-appropriate per-user data directory for **RE PDF**:
+/// - Windows: `%APPDATA%\RE-PDF`
+/// - macOS: `~/Library/Application Support/RE-PDF`
+/// - Linux/other: `$XDG_CONFIG_HOME/re-pdf` or `~/.config/re-pdf`
+pub fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(appdata).join("RE-PDF");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("RE-PDF");
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("re-pdf");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(".config").join("re-pdf");
+        }
+    }
+    std::env::temp_dir().join("RE-PDF")
+}
+
+/// Returns the platform preferences file path (`<app_data_dir>/prefs.ini`).
 pub fn default_prefs_path() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("RE-PDF")
-        .join("prefs.ini")
+    app_data_dir().join("prefs.ini")
 }
 
 /// Loads preferences from disk, returning defaults if the file does not exist or has invalid keys.

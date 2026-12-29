@@ -1,6 +1,6 @@
 # RE PDF
 
-**RE PDF** is a free, open-source (`MIT OR Apache-2.0`), ultra-lightweight, edit-first PDF editor for **Windows** written in pure **Rust** (`eframe`/`egui` + `pdfium-render` + `lopdf` + `Windows.Media.Ocr`). No Electron, no WebView2, no JavaScript runtimes.
+**RE PDF** is a free, open-source (`MIT OR Apache-2.0`), ultra-lightweight, edit-first PDF editor for **Windows & macOS** written in pure **Rust** (`eframe`/`egui` + `pdfium-render` + `lopdf` + `Windows.Media.Ocr` on Windows). No Electron, no WebView2, no JavaScript runtimes.
 
 ## Features
 - **High-DPI Async Viewer:** Non-blocking background PDFium raster worker with byte-bounded LRU page & thumbnail caching, smooth zoom (`Ctrl + Wheel`), panning (`Space + Drag` / middle click), encrypted PDF unlock prompts, drag-and-drop open, and CLI argument (`re-pdf.exe file.pdf`).
@@ -23,10 +23,28 @@
 - **Safe Non-Destructive Workflow:** Two-Stage Atomic Save Pipeline (`<file>.repdf.tmp` → verify → replace) with a **lossless surgical `lopdf` content-stream patcher** (preserves CMYK, `/OC BMC`, `W n` clips, `TJ` kerning, `Tr`, and subset fonts with `/Widths` + `/CharSet` missing-glyph detection), **Save & Optimize** (prune + renumber + Flate compression), and deterministic Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
 - **Integrated Frameless Workspace:** Soft dark-grey default theme with Sun/Moon toggle to the warm editorial light palette (`#F4F3EE`, `#FFFFFF`, `#B1ADA1`, `#2A2825`, `#C15F3C`).
 
-## Installation (Windows x64)
+## Installation (Windows x64 & macOS)
 Download the latest release from [GitHub Releases](https://github.com/Maxdack258/RE-PDF/releases):
-- **Installer:** `RE-PDF-Setup-1.0.0-x64.exe` (bundles `re-pdf.exe`, `repdf-cli.exe`, `pdfium.dll`, optional `.pdf` *Open With* registration)
-- **Portable:** `RE-PDF-1.0.0-windows-x64-portable.zip` (extract and run `re-pdf.exe` or `repdf-cli.exe`)
+- **Windows Installer:** `RE-PDF-Setup-1.0.0-x64.exe` (bundles `re-pdf.exe`, `repdf-cli.exe`, `pdfium.dll`, optional `.pdf` *Open With* registration)
+- **Windows Portable:** `RE-PDF-1.0.0-windows-x64-portable.zip` (extract and run `re-pdf.exe` or `repdf-cli.exe`)
+- **macOS (Apple Silicon & Intel):** `RE-PDF-1.0.0-macos-arm64.dmg` / `RE-PDF-1.0.0-macos-x64.dmg` (built via GitHub Actions on `macos-latest`; note: if Gatekeeper warns on an ad-hoc signed build, right-click → *Open* or run `xattr -cr "/Applications/RE PDF.app"`).
+
+## Building Locally (macOS)
+```bash
+# 1. Fetch official macOS PDFium binary into vendor/pdfium and target/debug
+chmod +x scripts/fetch-pdfium.sh scripts/bundle-macos.sh
+./scripts/fetch-pdfium.sh --copy-to-debug --copy-to-release
+
+# 2. Check, test, and run
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo run -p repdf-ui
+
+# 3. Build RE PDF.app + drag-to-Applications .dmg
+cargo build --release --workspace
+./scripts/bundle-macos.sh 1.0.0
+```
+*Note on macOS parity:* Core viewing, editing, lossless save, metadata, pages, forms, annotations/Free Draw, redaction, encryption, compare, XFDF, `repdf-cli`, MCP, accessibility, and preferences work natively on macOS (data stored in `~/Library/Application Support/RE-PDF/`, Reveal in Finder, Print via Preview.app). Offline OCR currently uses `Windows.Media.Ocr` and is Windows-only.
 
 ## Building Locally (Windows)
 ```powershell

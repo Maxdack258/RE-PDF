@@ -43,7 +43,8 @@ fn main() -> anyhow::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_TITLE)
-        .with_decorations(false)
+        // Use custom frameless titlebar on Windows/Linux; keep native traffic lights on macOS.
+        .with_decorations(cfg!(target_os = "macos"))
         .with_transparent(false)
         .with_resizable(true)
         .with_inner_size([1320.0, 840.0])

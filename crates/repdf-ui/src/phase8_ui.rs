@@ -349,9 +349,14 @@ fn render_print_tab(
 
     ui.add_space(12.0);
     ui.horizontal(|ui| {
+        let print_label = if cfg!(target_os = "macos") {
+            "Print via Preview…"
+        } else {
+            "Print via Windows…"
+        };
         if ui
             .add(
-                egui::Button::new(RichText::new("Print via Windows…").color(Color32::WHITE))
+                egui::Button::new(RichText::new(print_label).color(Color32::WHITE))
                     .fill(p.accent_primary),
             )
             .clicked()
@@ -363,13 +368,12 @@ fn render_print_tab(
         }
     });
     ui.add_space(6.0);
-    ui.label(
-        RichText::new(
-            "Note: Printing invokes Windows' default PDF print verb safely (no external binaries). For custom printer trays or poster tiling, export the print-ready PDF first.",
-        )
-        .small()
-        .color(p.text_muted),
-    );
+    let note_text = if cfg!(target_os = "macos") {
+        "Note: Printing opens the generated print-ready PDF in Preview.app (press Cmd+P to choose a printer). For custom printer trays or poster tiling, export the PDF directly."
+    } else {
+        "Note: Printing invokes Windows' default PDF print verb safely (no external binaries). For custom printer trays or poster tiling, export the print-ready PDF first."
+    };
+    ui.label(RichText::new(note_text).small().color(p.text_muted));
     action
 }
 

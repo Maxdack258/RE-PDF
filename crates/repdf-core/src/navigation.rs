@@ -93,7 +93,16 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: "file.save_optimize", label: "Save & Optimize", category: "File", shortcut: "" },
     PaletteCommand { id: "file.close_tab", label: "Close Current Tab", category: "File", shortcut: "Ctrl+W" },
     PaletteCommand { id: "file.reopen_tab", label: "Reopen Closed Tab", category: "File", shortcut: "Ctrl+Shift+T" },
-    PaletteCommand { id: "file.reveal", label: "Reveal File in Explorer", category: "File", shortcut: "" },
+    PaletteCommand {
+        id: "file.reveal",
+        label: if cfg!(target_os = "macos") {
+            "Reveal File in Finder"
+        } else {
+            "Reveal File in Explorer"
+        },
+        category: "File",
+        shortcut: "",
+    },
     PaletteCommand { id: "edit.undo", label: "Undo", category: "Edit", shortcut: "Ctrl+Z" },
     PaletteCommand { id: "edit.redo", label: "Redo", category: "Edit", shortcut: "Ctrl+Y" },
     PaletteCommand { id: "edit.copy_page_text", label: "Copy Current Page Text", category: "Edit", shortcut: "Ctrl+C" },
@@ -529,13 +538,10 @@ pub struct RecoveryEntry {
     pub pdf_path: PathBuf,
 }
 
-/// Returns `%APPDATA%\RE-PDF\recovery` (or fallback temp dir when `APPDATA` is unset).
+/// Returns `<app_data_dir>/recovery` (Windows `%APPDATA%\RE-PDF\recovery`,
+/// macOS `~/Library/Application Support/RE-PDF/recovery`).
 pub fn default_recovery_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("RE-PDF")
-        .join("recovery")
+    crate::prefs::app_data_dir().join("recovery")
 }
 
 fn meta_path_for(dir: &Path, id: &str) -> PathBuf {

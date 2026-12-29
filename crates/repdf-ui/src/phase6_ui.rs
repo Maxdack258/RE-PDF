@@ -174,7 +174,7 @@ impl Phase6UiState {
     }
 }
 
-/// Opens Windows Explorer selecting `path`.
+/// Reveals `path` in Windows Explorer (Windows), Finder (macOS), or the default file manager.
 pub fn reveal_in_explorer(path: &Path) {
     #[cfg(target_os = "windows")]
     {
@@ -182,9 +182,18 @@ pub fn reveal_in_explorer(path: &Path) {
             .arg(format!("/select,{}", path.display()))
             .spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = path;
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
     }
 }
 
@@ -275,8 +284,13 @@ pub fn render_tab_strip(
                                     actions.push(Phase6Action::ReopenClosedTab);
                                     ui.close();
                                 }
+                                let reveal_lbl = if cfg!(target_os = "macos") {
+                                    "Reveal in Finder"
+                                } else {
+                                    "Reveal in File Explorer"
+                                };
                                 if let Some(ref p) = tab.file_path
-                                    && ui.button("Reveal in File Explorer").clicked()
+                                    && ui.button(reveal_lbl).clicked()
                                 {
                                     actions.push(Phase6Action::RevealFile(p.clone()));
                                     ui.close();

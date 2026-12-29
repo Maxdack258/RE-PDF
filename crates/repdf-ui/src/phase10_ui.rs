@@ -191,8 +191,15 @@ pub fn render_phase10_modal(
                         }
                     }
                     Phase10ModalTab::Preferences => {
+                        let prefs_hint = if cfg!(target_os = "macos") {
+                            "Saved automatically to ~/Library/Application Support/RE-PDF/prefs.ini"
+                        } else if cfg!(target_os = "windows") {
+                            "Saved automatically to %APPDATA%\\RE-PDF\\prefs.ini"
+                        } else {
+                            "Saved automatically to ~/.config/re-pdf/prefs.ini"
+                        };
                         ui.label(
-                            RichText::new("Saved automatically to %APPDATA%\\RE-PDF\\prefs.ini")
+                            RichText::new(prefs_hint)
                                 .small()
                                 .color(p.text_muted),
                         );

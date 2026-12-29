@@ -18,12 +18,10 @@ pub struct SavedSignature {
     pub path: PathBuf,
 }
 
-/// Returns `%APPDATA%\RE-PDF\signatures` on Windows (or a local fallback directory).
+/// Returns `<app_data_dir>/signatures` (Windows `%APPDATA%\RE-PDF\signatures`,
+/// macOS `~/Library/Application Support/RE-PDF/signatures`).
 pub fn default_signature_vault_dir() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-        return PathBuf::from(appdata).join("RE-PDF").join("signatures");
-    }
-    std::env::temp_dir().join("RE-PDF").join("signatures")
+    crate::prefs::app_data_dir().join("signatures")
 }
 
 /// Lists all saved `.png` signatures inside `vault_dir`, newest first.

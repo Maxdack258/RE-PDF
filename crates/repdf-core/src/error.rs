@@ -6,17 +6,17 @@ use thiserror::Error;
 /// Errors returned by `repdf-core` operations.
 #[derive(Debug, Error)]
 pub enum CoreError {
-    /// `pdfium.dll` could not be located in any configured search path.
+    /// The platform PDFium shared library could not be located in any configured search path.
     #[error(
-        "Could not find `pdfium.dll`.\n\
-         Run `powershell -ExecutionPolicy Bypass -File scripts/fetch-pdfium.ps1` \
-         to download the Windows x64 PDFium binary, or set `{env_var}` to its path.\n\
+        "Could not find `{lib_name}`.\n{hint}\nSet `{env_var}` to override its path.\n\
          Searched locations:\n{formatted_paths}",
+        lib_name = platform_lib_hint().0,
+        hint = platform_lib_hint().1,
         env_var = crate::pdfium_loader::PDFIUM_DLL_ENV_VAR,
         formatted_paths = format_search_paths(.searched_paths)
     )]
     PdfiumNotFound {
-        /// Ordered list of paths checked while locating `pdfium.dll`.
+        /// Ordered list of paths checked while locating PDFium.
         searched_paths: Vec<PathBuf>,
     },
 
@@ -81,6 +81,25 @@ pub enum CoreError {
     /// Failed to encode or save a generated PDF fixture.
     #[error("Failed to generate PDF fixture: {0}")]
     FixtureGeneration(String),
+}
+
+fn platform_lib_hint() -> (&'static str, &'static str) {
+    if cfg!(target_os = "macos") {
+        (
+            "libpdfium.dylib",
+            "Run `./scripts/fetch-pdfium.sh --copy-to-debug` to download the macOS PDFium binary.",
+        )
+    } else if cfg!(target_os = "windows") {
+        (
+            "pdfium.dll",
+            "Run `powershell -ExecutionPolicy Bypass -File scripts/fetch-pdfium.ps1` to download the Windows x64 PDFium binary.",
+        )
+    } else {
+        (
+            "libpdfium.so",
+            "Run `./scripts/fetch-pdfium.sh --copy-to-debug` to download the platform PDFium binary.",
+        )
+    }
 }
 
 fn format_search_paths(paths: &[PathBuf]) -> String {
