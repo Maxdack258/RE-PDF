@@ -101,11 +101,14 @@ pub struct StreamPatchOutcome {
     pub bytes: Vec<u8>,
 }
 
-/// Maps single-byte font character codes (`0..=255`) to Unicode scalar values and back.
+/// Maps single-byte font character codes (`0..=255`) to Unicode scalar values and back,
+/// optionally restricted to glyphs actually present in a subset font (`/Widths` / `/CharSet`).
 #[derive(Debug, Clone)]
 struct FontEncodingMap {
     decode: [Option<char>; 256],
     encode: HashMap<char, u8>,
+    /// When `Some`, only characters present in this set exist in the embedded font subset.
+    available_chars: Option<HashSet<char>>,
 }
 
 impl FontEncodingMap {
@@ -118,7 +121,11 @@ impl FontEncodingMap {
                 encode.entry(ch).or_insert(b);
             }
         }
-        Self { decode, encode }
+        Self {
+            decode,
+            encode,
+            available_chars: None,
+        }
     }
 
     fn apply_difference(&mut self, code: u8, glyph_name: &[u8]) {
@@ -140,7 +147,28 @@ impl FontEncodingMap {
         out
     }
 
+    fn missing_chars(&self, text: &str) -> Vec<char> {
+        let mut missing = Vec::new();
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            let encodable = self.encode.contains_key(&ch);
+            let in_subset = self
+                .available_chars
+                .as_ref()
+                .is_none_or(|avail| ch == ' ' || avail.contains(&ch));
+            if (!encodable || !in_subset) && !missing.contains(&ch) {
+                missing.push(ch);
+            }
+        }
+        missing
+    }
+
     fn encode_str(&self, text: &str) -> Option<Vec<u8>> {
+        if !self.missing_chars(text).is_empty() {
+            return None;
+        }
         let mut out = Vec::with_capacity(text.len());
         for ch in text.chars() {
             let code = *self.encode.get(&ch)?;
@@ -193,6 +221,46 @@ fn glyph_name_to_char(name: &[u8]) -> Option<char> {
     }
     match name {
         b"space" => Some(' '),
+        b"exclam" => Some('!'),
+        b"quotedbl" => Some('"'),
+        b"numbersign" => Some('#'),
+        b"dollar" => Some('$'),
+        b"percent" => Some('%'),
+        b"ampersand" => Some('&'),
+        b"quotesingle" => Some('\''),
+        b"parenleft" => Some('('),
+        b"parenright" => Some(')'),
+        b"asterisk" => Some('*'),
+        b"plus" => Some('+'),
+        b"comma" => Some(','),
+        b"hyphen" => Some('-'),
+        b"period" => Some('.'),
+        b"slash" => Some('/'),
+        b"zero" => Some('0'),
+        b"one" => Some('1'),
+        b"two" => Some('2'),
+        b"three" => Some('3'),
+        b"four" => Some('4'),
+        b"five" => Some('5'),
+        b"six" => Some('6'),
+        b"seven" => Some('7'),
+        b"eight" => Some('8'),
+        b"nine" => Some('9'),
+        b"colon" => Some(':'),
+        b"semicolon" => Some(';'),
+        b"less" => Some('<'),
+        b"equal" => Some('='),
+        b"greater" => Some('>'),
+        b"question" => Some('?'),
+        b"at" => Some('@'),
+        b"bracketleft" => Some('['),
+        b"backslash" => Some('\\'),
+        b"bracketright" => Some(']'),
+        b"underscore" => Some('_'),
+        b"braceleft" => Some('{'),
+        b"bar" => Some('|'),
+        b"braceright" => Some('}'),
+        b"asciitilde" => Some('~'),
         b"copyright" => Some('\u{00A9}'),
         b"registered" => Some('\u{00AE}'),
         b"trademark" => Some('\u{2122}'),
@@ -215,6 +283,55 @@ fn glyph_name_to_char(name: &[u8]) -> Option<char> {
         [c] if c.is_ascii_graphic() => Some(*c as char),
         _ => None,
     }
+}
+
+fn parse_charset_chars(raw: &[u8]) -> HashSet<char> {
+    let mut set = HashSet::new();
+    for part in raw.split(|&b| b == b'/') {
+        if part.is_empty() {
+            continue;
+        }
+        let trimmed: Vec<u8> = part
+            .iter()
+            .copied()
+            .take_while(|b| !b.is_ascii_whitespace())
+            .collect();
+        if let Some(ch) = glyph_name_to_char(&trimmed) {
+            set.insert(ch);
+        }
+    }
+    set
+}
+
+/// Checks whether a page's PDF font dictionary (matching `raw_font_name`) contains
+/// glyphs for every character in `text`, inspecting `/Widths` and `/FontDescriptor /CharSet`.
+///
+/// Returns `Some(missing)` when subset coverage info is available (Type1/CFF/TrueType),
+/// or `None` if the font could not be inspected.
+pub fn check_page_font_missing_chars(
+    pdf_bytes: &[u8],
+    page_index: usize,
+    raw_font_name: &str,
+    text: &str,
+) -> Option<Vec<char>> {
+    let doc = Document::load_mem(pdf_bytes).ok()?;
+    let page_id = *doc.get_pages().values().nth(page_index)?;
+    let resources = read_inherited_resources(&doc, page_id);
+    let (encodings, base_fonts) = build_font_encodings(&doc, &resources);
+    let target = raw_font_name.trim().trim_start_matches('/').to_ascii_lowercase();
+    for (res_name, bf) in &base_fonts {
+        let bf_clean = bf.trim().trim_start_matches('/').to_ascii_lowercase();
+        let matches = bf_clean == target
+            || bf_clean.ends_with(&format!("+{target}"))
+            || target.ends_with(&format!("+{bf_clean}"));
+        if matches
+            && let Some(enc) = encodings.get(res_name)
+            && enc.available_chars.is_some()
+        {
+            return Some(enc.missing_chars(text));
+        }
+    }
+    None
 }
 
 fn normalize_match_text(s: &str) -> String {
@@ -344,6 +461,52 @@ fn build_font_encodings(
                 }
             }
         }
+        // Detect subsetted Type1/CFF/TrueType missing glyphs via `/Widths` + `/FontDescriptor /CharSet`.
+        let mut avail: Option<HashSet<char>> = None;
+        if let Ok(first_char) = fd.get(b"FirstChar").and_then(|o| o.as_i64())
+            && let Ok(widths_obj) = fd.get(b"Widths")
+        {
+            let widths = match widths_obj {
+                Object::Array(arr) => Some(arr),
+                Object::Reference(rid) => doc.get_object(*rid).ok().and_then(|o| o.as_array().ok()),
+                _ => None,
+            };
+            if let Some(arr) = widths {
+                let mut wset = HashSet::new();
+                for (i, item) in arr.iter().enumerate() {
+                    let code = first_char + i as i64;
+                    if (0..=255).contains(&code) && obj_num(item) > 0.0
+                        && let Some(ch) = enc.decode[code as usize]
+                    {
+                        wset.insert(ch);
+                    }
+                }
+                avail = Some(wset);
+            }
+        }
+        let desc_dict = match fd.get(b"FontDescriptor") {
+            Ok(Object::Dictionary(d)) => Some(d),
+            Ok(Object::Reference(rid)) => doc.get_dictionary(*rid).ok(),
+            _ => None,
+        };
+        if let Some(dd) = desc_dict
+            && let Ok(charset_obj) = dd.get(b"CharSet")
+        {
+            let raw_cs = match charset_obj {
+                Object::String(b, _) => Some(b.as_slice()),
+                _ => None,
+            };
+            if let Some(cs_bytes) = raw_cs {
+                let cs_set = parse_charset_chars(cs_bytes);
+                if !cs_set.is_empty() {
+                    avail = Some(match avail {
+                        Some(wset) => wset.intersection(&cs_set).copied().collect(),
+                        None => cs_set,
+                    });
+                }
+            }
+        }
+        enc.available_chars = avail;
         encodings.insert(name.clone(), enc);
     }
     (encodings, base_fonts)
@@ -1347,5 +1510,62 @@ mod tests {
         let extracted = reloaded.extract_text(&[1]).unwrap_or_default();
         assert!(extracted.contains("Friday 8 May 2028"), "updated text missing: {extracted:?}");
         assert!(extracted.contains("WMA11/01"), "neighboring text missing: {extracted:?}");
+    }
+
+    #[test]
+    fn detects_missing_subset_glyph_via_widths_and_charset() {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let desc_id = doc.add_object(Object::Dictionary(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "MGUAYV+MyriadPro-Bold",
+            "CharSet" => Object::String(b"/F/M/a/d/e/i/n/r/space/u/y/zero/one/two/six/eight/nine".to_vec(), StringFormat::Literal),
+        }));
+        let mut widths = vec![Object::Integer(0); 90];
+        for ch in [' ', '0', '1', '2', '6', '8', '9', 'F', 'M', 'a', 'd', 'e', 'i', 'n', 'r', 'u', 'y'] {
+            widths[(ch as usize) - 32] = Object::Integer(520);
+        }
+        let font_id = doc.add_object(Object::Dictionary(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "MGUAYV+MyriadPro-Bold",
+            "Encoding" => "WinAnsiEncoding",
+            "FirstChar" => 32i64,
+            "LastChar" => 121i64,
+            "Widths" => Object::Array(widths),
+            "FontDescriptor" => desc_id,
+        }));
+        let res_id = doc.add_object(Object::Dictionary(dictionary! {
+            "Font" => dictionary! { "T1_4" => font_id },
+        }));
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"BT /T1_4 20 Tf 100 700 Td (Friday 8 May 2026) Tj ET\n".to_vec()));
+        let page_id = doc.add_object(Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id,
+            "Contents" => content_id,
+        }));
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }));
+        let cat_id = doc.add_object(Object::Dictionary(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        }));
+        doc.trailer.set("Root", cat_id);
+        let mut src = Vec::new();
+        doc.save_to(&mut src).unwrap_or_else(|e| panic!("{e}"));
+
+        assert_eq!(
+            check_page_font_missing_chars(&src, 0, "MGUAYV+MyriadPro-Bold", "Friday 8 May 2028"),
+            Some(vec![])
+        );
+        assert_eq!(
+            check_page_font_missing_chars(&src, 0, "MGUAYV+MyriadPro-Bold", "Friday 10 June 2029"),
+            Some(vec!['J'])
+        );
     }
 }

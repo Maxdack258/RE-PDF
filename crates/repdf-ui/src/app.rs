@@ -9,6 +9,11 @@ use crate::phase5_ui::{
     AnnotTool, Phase5Action, Phase5UiState, draw_pending_redactions, render_annotate_inspector,
     render_forms_modal, render_ocr_controls, render_redact_inspector, render_signature_vault_modal,
 };
+use crate::phase6_ui::{
+    CloseConfirmTarget, ClosedTab, LeftRailTab, Phase6Action, Phase6UiState, TabRecord,
+    render_bookmarks_panel, render_close_confirm_modal, render_command_palette, render_find_bar,
+    render_recovery_modal, render_tab_strip, reveal_in_explorer,
+};
 use crate::text_ui::{
     ActiveTextEdit, TextEditAction, TextEditorState, render_inline_text_editor,
     render_text_inspector_section,
@@ -25,10 +30,11 @@ use repdf_core::{
     HistoryStack, ImageCrop, MAX_SINGLE_PAGE_BYTES, MAX_ZOOM, MIN_ZOOM, MetadataMutation,
     NewAnnotation, PageCoordinateTransform, PageObjectKind, PageObjectSummary, PageOperation,
     PdfRectPt, PdfiumSearchConfig, Point2D, RedactionMark, RenderKind, ScreenRect, SnapGuide,
-    THUMBNAIL_MAX_SIDE_PX, TextBlock, TextRun, WorkerCommand, WorkerEvent,
-    cluster_text_runs_with_paths, compute_fit_page_zoom, compute_fit_width_zoom,
-    compute_page_render_dimensions, compute_snap_guides, compute_thumbnail_dimensions,
-    find_block_for_object, hit_test_topmost, resize_pdf_rect, select_in_marquee,
+    THUMBNAIL_MAX_SIDE_PX, TextBlock, TextRun, ViewLayout, WorkerCommand, WorkerEvent,
+    clear_recovery_entry, cluster_text_runs_with_paths, compute_fit_page_zoom,
+    compute_fit_width_zoom, compute_page_render_dimensions, compute_snap_guides,
+    compute_thumbnail_dimensions, default_recovery_dir, find_block_for_object, hit_test_topmost,
+    list_recovery_entries, resize_pdf_rect, save_recovery_snapshot, select_in_marquee,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -216,6 +222,12 @@ pub struct RePdfApp {
     phase5_ui: Phase5UiState,
     phase5_drag: Option<Phase5Drag>,
 
+    // Phase 6 Tabs, Search, Bookmarks, Page Labels, Layouts, Command Palette & Recovery.
+    phase6_ui: Phase6UiState,
+    force_close_window: bool,
+    opening_for_existing_tab: bool,
+    last_canvas_viewport_rect: Rect,
+
     // Window transition repaint guard to prevent stale GL swap-buffer ghosting on Windows.
     prev_maximized: bool,
     prev_minimized: bool,
@@ -296,6 +308,10 @@ impl RePdfApp {
             text_ui: TextEditorState::default(),
             phase5_ui: Phase5UiState::default(),
             phase5_drag: None,
+            phase6_ui: Phase6UiState::default(),
+            force_close_window: false,
+            opening_for_existing_tab: false,
+            last_canvas_viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0)),
             prev_maximized: false,
             prev_minimized: false,
             prev_content_size: Vec2::ZERO,
@@ -309,6 +325,12 @@ impl RePdfApp {
             logo_large,
             last_window_title: APP_TITLE.to_string(),
         };
+
+        let recovery = list_recovery_entries(&default_recovery_dir());
+        if !recovery.is_empty() {
+            app.phase6_ui.recovery_entries = recovery;
+            app.phase6_ui.recovery_modal_open = true;
+        }
 
         if let Some(path) = initial_file {
             app.open_file_path(path);
@@ -430,9 +452,56 @@ impl RePdfApp {
                     self.canvas_scroll_offset = Vec2::ZERO;
                     self.pending_scroll_offset = Some(ScrollTarget { offset: Vec2::ZERO });
                     self.pending_fit_width = true;
+                    self.phase6_ui.search_hits.clear();
+                    self.phase6_ui.active_hit_index = None;
+                    if !self.opening_for_existing_tab {
+                        // Reuse existing tab if same path is already open; otherwise create new tab.
+                        let existing_id = summary.source_path.as_ref().and_then(|sp| {
+                            self.phase6_ui
+                                .tabs
+                                .iter()
+                                .find(|t| t.file_path.as_ref() == Some(sp))
+                                .map(|t| t.id)
+                        });
+                        if let Some(eid) = existing_id {
+                            self.phase6_ui.active_tab_id = Some(eid);
+                        } else {
+                            let tid = self.phase6_ui.alloc_tab_id();
+                            let page_labels =
+                                (1..=summary.page_count()).map(|i| i.to_string()).collect();
+                            self.phase6_ui.tabs.push(TabRecord {
+                                id: tid,
+                                display_name: summary.display_name.clone(),
+                                file_path: summary.source_path.clone(),
+                                bytes_snapshot: None,
+                                recovery_id: format!("tab_{tid}_{}", std::process::id()),
+                                dirty: false,
+                                active_page: 0,
+                                zoom: self.zoom,
+                                view_layout: self.phase6_ui.view_layout,
+                                bookmarks: Vec::new(),
+                                page_labels,
+                            });
+                            self.phase6_ui.active_tab_id = Some(tid);
+                        }
+                    } else {
+                        self.opening_for_existing_tab = false;
+                        if let Some(tab) = self.phase6_ui.active_tab() {
+                            self.current_page = tab
+                                .active_page
+                                .min(summary.page_count().saturating_sub(1));
+                            self.zoom = tab.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+                            self.phase6_ui.view_layout = tab.view_layout;
+                            self.pending_fit_width = false;
+                            self.pending_page_jump = Some(self.current_page);
+                        }
+                    }
                     self.document = Some(summary);
                     self.sync_window_title(ctx);
-                    self.ensure_page_inspected(0);
+                    self.ensure_page_inspected(self.current_page);
+                    if let Some(worker) = self.worker.as_ref() {
+                        let _ = worker.send(WorkerCommand::LoadNavigation { generation });
+                    }
                 }
                 WorkerEvent::PasswordRequired {
                     generation,
@@ -656,11 +725,25 @@ impl RePdfApp {
                     self.is_saving = false;
                     self.history.mark_saved();
                     if let Some(doc) = self.document.as_mut() {
-                        doc.source_path = Some(path);
+                        doc.source_path = Some(path.clone());
                         doc.display_name = display_name.clone();
+                    }
+                    if let Some(tab) = self.phase6_ui.active_tab_mut() {
+                        tab.file_path = Some(path);
+                        tab.display_name = display_name.clone();
+                        tab.dirty = false;
+                        clear_recovery_entry(&default_recovery_dir(), &tab.recovery_id);
                     }
                     self.sync_window_title(ctx);
                     self.show_toast(ctx, format!("Saved `{display_name}`"));
+                    if let Some(close_id) = self.phase6_ui.pending_tab_close.take() {
+                        self.finish_close_tab(close_id);
+                    }
+                    if self.phase6_ui.pending_quit_after_save {
+                        self.phase6_ui.pending_quit_after_save = false;
+                        self.force_close_window = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                 }
                 WorkerEvent::MetadataLoaded {
                     generation,
@@ -834,6 +917,90 @@ impl RePdfApp {
                         format!("OCR complete: {words_found} word(s) across {pages_processed} page(s)"),
                     );
                 }
+                WorkerEvent::NavigationLoaded {
+                    generation,
+                    bookmarks,
+                    page_labels,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    if let Some(tab) = self.phase6_ui.active_tab_mut() {
+                        tab.bookmarks = bookmarks;
+                        tab.page_labels = page_labels;
+                    }
+                }
+                WorkerEvent::SearchResults {
+                    generation,
+                    query,
+                    hits,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    if query == self.phase6_ui.find_query {
+                        self.phase6_ui.active_hit_index = (!hits.is_empty()).then_some(0);
+                        if let Some(first) = hits.first() {
+                            self.pending_page_jump = Some(first.page_index);
+                            self.current_page = first.page_index;
+                        }
+                        self.phase6_ui.search_hits = hits;
+                    }
+                }
+                WorkerEvent::PageTextExtracted {
+                    generation,
+                    page_index,
+                    text,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    if !text.is_empty() {
+                        ctx.copy_text(text);
+                        self.show_toast(
+                            ctx,
+                            format!("Copied page {} text", self.phase6_ui.label_for_page(page_index)),
+                        );
+                    } else {
+                        self.show_toast(ctx, "No selectable text found on this page");
+                    }
+                }
+                WorkerEvent::BytesSnapshotted {
+                    generation,
+                    request_id,
+                    bytes,
+                } => {
+                    if generation != self.doc_generation {
+                        continue;
+                    }
+                    if self.phase6_ui.autosave_snapshot_req_id == Some(request_id) {
+                        self.phase6_ui.autosave_snapshot_req_id = None;
+                        if let Some(tab) = self.phase6_ui.active_tab()
+                            && tab.dirty
+                        {
+                            let _ = save_recovery_snapshot(
+                                &default_recovery_dir(),
+                                &tab.recovery_id,
+                                &tab.display_name,
+                                tab.file_path.as_deref(),
+                                &bytes,
+                            );
+                        }
+                    }
+                    if self.phase6_ui.tab_switch_snapshot_req_id == Some(request_id) {
+                        self.phase6_ui.tab_switch_snapshot_req_id = None;
+                        let layout = self.phase6_ui.view_layout;
+                        if let Some(tab) = self.phase6_ui.active_tab_mut() {
+                            tab.bytes_snapshot = Some(bytes);
+                            tab.active_page = self.current_page;
+                            tab.zoom = self.zoom;
+                            tab.view_layout = layout;
+                        }
+                        if let Some(target_id) = self.phase6_ui.pending_tab_switch.take() {
+                            self.activate_tab(target_id);
+                        }
+                    }
+                }
                 WorkerEvent::OperationFailed { generation, message } => {
                     if generation != self.doc_generation {
                         continue;
@@ -860,7 +1027,11 @@ impl RePdfApp {
     }
 
     fn sync_window_title(&mut self, ctx: &egui::Context) {
-        let dirty = if self.history.is_dirty() { "*" } else { "" };
+        let is_dirty = self.history.is_dirty();
+        if let Some(tab) = self.phase6_ui.active_tab_mut() {
+            tab.dirty = is_dirty;
+        }
+        let dirty = if is_dirty { "*" } else { "" };
         let desired = match &self.document {
             Some(doc) => format!("{dirty}{} — {}", doc.display_name, APP_TITLE),
             None => APP_TITLE.to_string(),
@@ -868,6 +1039,392 @@ impl RePdfApp {
         if desired != self.last_window_title {
             self.last_window_title = desired.clone();
             ctx.send_viewport_cmd(ViewportCommand::Title(desired));
+        }
+    }
+
+    fn tick_autosave_recovery(&mut self) {
+        if self.phase6_ui.autosave_snapshot_req_id.is_some() {
+            return;
+        }
+        let elapsed = self.phase6_ui.last_autosave_at.elapsed().as_secs();
+        if elapsed < 60 {
+            return;
+        }
+        let Some(tab) = self.phase6_ui.active_tab() else {
+            return;
+        };
+        if !tab.dirty {
+            return;
+        }
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        let req_id = self.phase6_ui.alloc_snapshot_req();
+        self.phase6_ui.autosave_snapshot_req_id = Some(req_id);
+        self.phase6_ui.last_autosave_at = std::time::Instant::now();
+        let _ = worker.send(WorkerCommand::SnapshotBytes {
+            generation: self.doc_generation,
+            request_id: req_id,
+        });
+    }
+
+    fn handle_window_close_guard(&mut self, ctx: &egui::Context) {
+        if self.force_close_window {
+            return;
+        }
+        let close_req = ctx.input(|i| i.viewport().close_requested());
+        if !close_req {
+            return;
+        }
+        let any_dirty = self.history.is_dirty() || self.phase6_ui.tabs.iter().any(|t| t.dirty);
+        if any_dirty {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.phase6_ui.close_confirm = Some(CloseConfirmTarget::QuitApp);
+        }
+    }
+
+    fn request_switch_tab(&mut self, target_id: u64) {
+        if self.phase6_ui.active_tab_id == Some(target_id) {
+            return;
+        }
+        if self.document.is_some()
+            && let Some(worker) = self.worker.as_ref()
+        {
+            let req_id = self.phase6_ui.alloc_snapshot_req();
+            self.phase6_ui.pending_tab_switch = Some(target_id);
+            self.phase6_ui.tab_switch_snapshot_req_id = Some(req_id);
+            let _ = worker.send(WorkerCommand::SnapshotBytes {
+                generation: self.doc_generation,
+                request_id: req_id,
+            });
+            return;
+        }
+        self.activate_tab(target_id);
+    }
+
+    fn activate_tab(&mut self, target_id: u64) {
+        let Some(tab) = self.phase6_ui.tabs.iter().find(|t| t.id == target_id).cloned() else {
+            return;
+        };
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        self.phase6_ui.active_tab_id = Some(target_id);
+        self.opening_for_existing_tab = true;
+        self.doc_generation = self.doc_generation.wrapping_add(1);
+        self.is_loading = true;
+        self.loading_name = Some(tab.display_name.clone());
+        if let Some(bytes) = tab.bytes_snapshot {
+            let _ = worker.send(WorkerCommand::OpenBytes {
+                generation: self.doc_generation,
+                name: tab.display_name,
+                bytes: bytes.to_vec(),
+                password: None,
+            });
+        } else if let Some(path) = tab.file_path {
+            let _ = worker.send(WorkerCommand::OpenFile {
+                generation: self.doc_generation,
+                path,
+                password: None,
+            });
+        } else {
+            self.is_loading = false;
+            self.opening_for_existing_tab = false;
+        }
+    }
+
+    fn request_close_tab(&mut self, tab_id: u64) {
+        let dirty = self
+            .phase6_ui
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| t.dirty);
+        if dirty {
+            self.phase6_ui.close_confirm = Some(CloseConfirmTarget::CloseTab(tab_id));
+        } else {
+            self.finish_close_tab(tab_id);
+        }
+    }
+
+    fn finish_close_tab(&mut self, tab_id: u64) {
+        let Some(pos) = self.phase6_ui.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let removed = self.phase6_ui.tabs.remove(pos);
+        clear_recovery_entry(&default_recovery_dir(), &removed.recovery_id);
+        self.phase6_ui.closed_tabs.push(ClosedTab {
+            display_name: removed.display_name,
+            file_path: removed.file_path,
+            bytes_snapshot: removed.bytes_snapshot,
+        });
+        if self.phase6_ui.closed_tabs.len() > 20 {
+            self.phase6_ui.closed_tabs.remove(0);
+        }
+        if self.phase6_ui.active_tab_id == Some(tab_id) {
+            if let Some(next_tab) = self
+                .phase6_ui
+                .tabs
+                .get(pos.min(self.phase6_ui.tabs.len().saturating_sub(1)))
+            {
+                let next_id = next_tab.id;
+                self.activate_tab(next_id);
+            } else {
+                self.phase6_ui.active_tab_id = None;
+                self.document = None;
+                self.history.clear();
+                self.page_cache.clear();
+                self.thumb_cache.clear();
+                self.page_objects.clear();
+                self.page_text_blocks.clear();
+                self.selected_objects.clear();
+                self.phase6_ui.search_hits.clear();
+                self.phase6_ui.active_hit_index = None;
+                self.doc_generation = self.doc_generation.wrapping_add(1);
+                if let Some(worker) = self.worker.as_ref() {
+                    let _ = worker.send(WorkerCommand::CloseDocument {
+                        generation: self.doc_generation,
+                    });
+                }
+            }
+        }
+    }
+
+    fn reopen_closed_tab(&mut self, ctx: &egui::Context) {
+        let Some(closed) = self.phase6_ui.closed_tabs.pop() else {
+            self.show_toast(ctx, "No closed tabs to reopen");
+            return;
+        };
+        if let Some(path) = closed.file_path {
+            if path.is_file() {
+                self.open_file_path(path);
+                return;
+            }
+        }
+        if let Some(bytes) = closed.bytes_snapshot
+            && let Some(worker) = self.worker.as_ref()
+        {
+            self.doc_generation = self.doc_generation.wrapping_add(1);
+            self.is_loading = true;
+            self.loading_name = Some(closed.display_name.clone());
+            let _ = worker.send(WorkerCommand::OpenBytes {
+                generation: self.doc_generation,
+                name: closed.display_name,
+                bytes: bytes.to_vec(),
+                password: None,
+            });
+        }
+    }
+
+    fn step_search(&mut self, delta: i32) {
+        let len = self.phase6_ui.search_hits.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.phase6_ui.active_hit_index.unwrap_or(0) as i32;
+        let next = (cur + delta).rem_euclid(len as i32) as usize;
+        self.phase6_ui.active_hit_index = Some(next);
+        let page_idx = self.phase6_ui.search_hits[next].page_index;
+        self.current_page = page_idx;
+        self.pending_page_jump = Some(page_idx);
+    }
+
+    fn execute_palette_command(&mut self, cmd_id: &str, ctx: &egui::Context) {
+        match cmd_id {
+            "file.open" => self.open_file_dialog(),
+            "file.save" => self.save_document(false),
+            "file.save_as" => self.save_document(true),
+            "file.save_optimize" => self.save_document_with_options(true, true),
+            "file.close_tab" => {
+                if let Some(id) = self.phase6_ui.active_tab_id {
+                    self.request_close_tab(id);
+                }
+            }
+            "file.reopen_tab" => self.reopen_closed_tab(ctx),
+            "file.reveal" => {
+                if let Some(p) = self.document.as_ref().and_then(|d| d.source_path.clone()) {
+                    reveal_in_explorer(&p);
+                }
+            }
+            "edit.undo" => self.undo(ctx),
+            "edit.redo" => self.redo(ctx),
+            "edit.copy_page_text" => {
+                if self.document.is_some()
+                    && let Some(worker) = self.worker.as_ref()
+                {
+                    let _ = worker.send(WorkerCommand::ExtractPageText {
+                        generation: self.doc_generation,
+                        page_index: self.current_page,
+                    });
+                }
+            }
+            "nav.find" => {
+                self.phase6_ui.find_open = true;
+                self.phase6_ui.find_focus_needed = true;
+            }
+            "nav.find_next" => self.step_search(1),
+            "nav.find_prev" => self.step_search(-1),
+            "view.continuous" => {
+                self.phase6_ui.view_layout = ViewLayout::Continuous;
+                self.pending_page_jump = Some(self.current_page);
+            }
+            "view.single" => {
+                self.phase6_ui.view_layout = ViewLayout::SinglePage;
+                self.pending_scroll_offset = Some(ScrollTarget { offset: Vec2::ZERO });
+            }
+            "view.twoup" => {
+                self.phase6_ui.view_layout = ViewLayout::TwoUp;
+                self.pending_page_jump = Some(self.current_page);
+            }
+            "view.read_mode" => {
+                self.phase6_ui.read_mode = !self.phase6_ui.read_mode;
+            }
+            "view.fit_width" => self.apply_fit_width(),
+            "view.fit_page" => self.apply_fit_page(),
+            "view.zoom_100" => self.set_zoom(1.0),
+            "view.toggle_theme" => {
+                self.theme_mode = self.theme_mode.toggled();
+                theme::apply_theme(ctx, self.theme_mode);
+            }
+            "view.toggle_rail" => self.left_rail_open = !self.left_rail_open,
+            "view.toggle_inspector" => {
+                self.inspector_open = !self.inspector_open;
+                self.inspector_pinned = self.inspector_open;
+            }
+            "view.bookmarks" => {
+                self.left_rail_open = true;
+                self.phase6_ui.left_rail_tab = LeftRailTab::Bookmarks;
+            }
+            "view.thumbnails" => {
+                self.left_rail_open = true;
+                self.phase6_ui.left_rail_tab = LeftRailTab::Thumbnails;
+            }
+            "mode.select" => {
+                self.active_mode = AppMode::SelectEdit;
+                self.sync_inspector_visibility();
+            }
+            "mode.text" => {
+                self.active_mode = AppMode::Text;
+                self.ensure_system_fonts_loaded();
+                self.sync_inspector_visibility();
+            }
+            "mode.image" => {
+                self.active_mode = AppMode::Image;
+                self.sync_inspector_visibility();
+            }
+            "mode.annotate" => {
+                self.active_mode = AppMode::Annotate;
+                self.sync_inspector_visibility();
+            }
+            "mode.redact" => {
+                self.active_mode = AppMode::Redact;
+                self.sync_inspector_visibility();
+            }
+            "mode.pages" => {
+                self.active_mode = AppMode::Pages;
+                self.sync_inspector_visibility();
+            }
+            "mode.metadata" => self.open_metadata_manager(false),
+            "tools.forms" => self.handle_phase5_action(Phase5Action::OpenForms),
+            "tools.signatures" => self.handle_phase5_action(Phase5Action::OpenSignatureVault),
+            "tools.ocr" => {
+                self.handle_phase5_action(Phase5Action::RunOcrCurrentPage);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_phase6_action(&mut self, action: Phase6Action, ctx: &egui::Context) {
+        match action {
+            Phase6Action::SwitchTab(id) => self.request_switch_tab(id),
+            Phase6Action::CloseTab(id) => self.request_close_tab(id),
+            Phase6Action::ReopenClosedTab => self.reopen_closed_tab(ctx),
+            Phase6Action::RevealFile(path) => reveal_in_explorer(&path),
+            Phase6Action::RunSearch {
+                query,
+                case_sensitive,
+            } => {
+                if let Some(worker) = self.worker.as_ref() {
+                    let _ = worker.send(WorkerCommand::SearchDocument {
+                        generation: self.doc_generation,
+                        query,
+                        case_sensitive,
+                    });
+                }
+            }
+            Phase6Action::ClearSearch => {
+                self.phase6_ui.search_hits.clear();
+                self.phase6_ui.active_hit_index = None;
+            }
+            Phase6Action::StepSearch(delta) => self.step_search(delta),
+            Phase6Action::JumpToPage(pi) => {
+                self.current_page = pi;
+                self.pending_page_jump = Some(pi);
+                if self.phase6_ui.view_layout == ViewLayout::SinglePage {
+                    self.pending_scroll_offset = Some(ScrollTarget { offset: Vec2::ZERO });
+                }
+            }
+            Phase6Action::ExecuteCommand(id) => self.execute_palette_command(id, ctx),
+            Phase6Action::RecoverSnapshot(entry) => {
+                if let Ok(bytes) = std::fs::read(&entry.pdf_path)
+                    && let Some(worker) = self.worker.as_ref()
+                {
+                    clear_recovery_entry(&default_recovery_dir(), &entry.id);
+                    self.phase6_ui.recovery_entries.retain(|e| e.id != entry.id);
+                    if self.phase6_ui.recovery_entries.is_empty() {
+                        self.phase6_ui.recovery_modal_open = false;
+                    }
+                    self.doc_generation = self.doc_generation.wrapping_add(1);
+                    self.is_loading = true;
+                    self.loading_name = Some(entry.display_name.clone());
+                    let _ = worker.send(WorkerCommand::OpenBytes {
+                        generation: self.doc_generation,
+                        name: entry.display_name,
+                        bytes,
+                        password: None,
+                    });
+                }
+            }
+            Phase6Action::DiscardRecovery(entry) => {
+                clear_recovery_entry(&default_recovery_dir(), &entry.id);
+                self.phase6_ui.recovery_entries.retain(|e| e.id != entry.id);
+                if self.phase6_ui.recovery_entries.is_empty() {
+                    self.phase6_ui.recovery_modal_open = false;
+                }
+            }
+            Phase6Action::DismissRecoveryModal => {
+                self.phase6_ui.recovery_modal_open = false;
+            }
+            Phase6Action::ConfirmSaveThenClose(target) => {
+                self.phase6_ui.close_confirm = None;
+                match target {
+                    CloseConfirmTarget::CloseTab(id) => {
+                        self.phase6_ui.pending_tab_close = Some(id);
+                    }
+                    CloseConfirmTarget::QuitApp => {
+                        self.phase6_ui.pending_quit_after_save = true;
+                    }
+                }
+                self.save_document(false);
+            }
+            Phase6Action::ConfirmDiscardThenClose(target) => {
+                self.phase6_ui.close_confirm = None;
+                match target {
+                    CloseConfirmTarget::CloseTab(id) => self.finish_close_tab(id),
+                    CloseConfirmTarget::QuitApp => {
+                        for tab in &self.phase6_ui.tabs {
+                            clear_recovery_entry(&default_recovery_dir(), &tab.recovery_id);
+                        }
+                        self.force_close_window = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
+            }
+            Phase6Action::CancelCloseConfirm => {
+                self.phase6_ui.close_confirm = None;
+                self.phase6_ui.pending_tab_close = None;
+                self.phase6_ui.pending_quit_after_save = false;
+            }
         }
     }
 
@@ -2090,32 +2647,114 @@ impl RePdfApp {
         if self.password_prompt.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (open_p, save_p, save_as_p, undo_p, redo_p, zoom_in, zoom_out, fit_w, actual, del_p, esc_p, shift, arrows) =
-            ctx.input(|i| {
-                let ctrl = i.modifiers.ctrl || i.modifiers.command;
-                let shift = i.modifiers.shift;
-                let arrows = (
-                    i.key_pressed(Key::ArrowLeft),
-                    i.key_pressed(Key::ArrowRight),
-                    i.key_pressed(Key::ArrowUp),
-                    i.key_pressed(Key::ArrowDown),
-                );
-                (
-                    ctrl && i.key_pressed(Key::O),
-                    ctrl && !shift && i.key_pressed(Key::S),
-                    ctrl && shift && i.key_pressed(Key::S),
-                    ctrl && !shift && i.key_pressed(Key::Z),
-                    (ctrl && i.key_pressed(Key::Y)) || (ctrl && shift && i.key_pressed(Key::Z)),
-                    ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
-                    ctrl && i.key_pressed(Key::Minus),
-                    ctrl && i.key_pressed(Key::Num0),
-                    ctrl && i.key_pressed(Key::Num1),
-                    i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
-                    i.key_pressed(Key::Escape),
-                    shift,
-                    arrows,
-                )
+        let (
+            open_p,
+            save_p,
+            save_as_p,
+            undo_p,
+            redo_p,
+            zoom_in,
+            zoom_out,
+            fit_w,
+            actual,
+            del_p,
+            esc_p,
+            find_p,
+            find_next_p,
+            find_prev_p,
+            palette_p,
+            copy_p,
+            close_tab_p,
+            reopen_tab_p,
+            read_mode_p,
+            page_up_p,
+            page_down_p,
+            shift,
+            arrows,
+        ) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let shift = i.modifiers.shift;
+            let arrows = (
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+            );
+            (
+                ctrl && i.key_pressed(Key::O),
+                ctrl && !shift && i.key_pressed(Key::S),
+                ctrl && shift && i.key_pressed(Key::S),
+                ctrl && !shift && i.key_pressed(Key::Z),
+                (ctrl && i.key_pressed(Key::Y)) || (ctrl && shift && i.key_pressed(Key::Z)),
+                ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
+                ctrl && i.key_pressed(Key::Minus),
+                ctrl && i.key_pressed(Key::Num0),
+                ctrl && i.key_pressed(Key::Num1),
+                i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+                i.key_pressed(Key::Escape),
+                ctrl && i.key_pressed(Key::F),
+                !shift && i.key_pressed(Key::F3),
+                shift && i.key_pressed(Key::F3),
+                ctrl && i.key_pressed(Key::K),
+                ctrl && !shift && i.key_pressed(Key::C),
+                ctrl && !shift && i.key_pressed(Key::W),
+                ctrl && shift && i.key_pressed(Key::T),
+                i.key_pressed(Key::F11),
+                i.key_pressed(Key::PageUp),
+                i.key_pressed(Key::PageDown),
+                shift,
+                arrows,
+            )
+        });
+
+        if palette_p {
+            self.phase6_ui.palette_open = !self.phase6_ui.palette_open;
+            self.phase6_ui.palette_focus_needed = self.phase6_ui.palette_open;
+            self.phase6_ui.palette_query.clear();
+            self.phase6_ui.palette_selected = 0;
+        }
+        if find_p && self.document.is_some() {
+            self.phase6_ui.find_open = true;
+            self.phase6_ui.find_focus_needed = true;
+        }
+        if find_next_p {
+            self.step_search(1);
+        }
+        if find_prev_p {
+            self.step_search(-1);
+        }
+        if copy_p && self.document.is_some() && self.text_ui.active_edit.is_none()
+            && let Some(worker) = self.worker.as_ref()
+        {
+            let _ = worker.send(WorkerCommand::ExtractPageText {
+                generation: self.doc_generation,
+                page_index: self.current_page,
             });
+        }
+        if close_tab_p
+            && let Some(id) = self.phase6_ui.active_tab_id
+        {
+            self.request_close_tab(id);
+        }
+        if reopen_tab_p {
+            self.reopen_closed_tab(ctx);
+        }
+        if read_mode_p {
+            self.phase6_ui.read_mode = !self.phase6_ui.read_mode;
+        }
+        if let Some(doc) = self.document.as_ref()
+            && self.phase6_ui.view_layout != ViewLayout::Continuous
+        {
+            let step = if self.phase6_ui.view_layout == ViewLayout::TwoUp { 2 } else { 1 };
+            let max_p = doc.page_count().saturating_sub(1);
+            if page_down_p {
+                self.current_page = (self.current_page + step).min(max_p);
+                self.pending_scroll_offset = Some(ScrollTarget { offset: Vec2::ZERO });
+            } else if page_up_p {
+                self.current_page = self.current_page.saturating_sub(step);
+                self.pending_scroll_offset = Some(ScrollTarget { offset: Vec2::ZERO });
+            }
+        }
 
         if open_p {
             self.open_file_dialog();
@@ -2133,7 +2772,13 @@ impl RePdfApp {
             self.redo(ctx);
         }
         if esc_p {
-            if self.text_ui.active_edit.take().is_none() {
+            if self.phase6_ui.find_open {
+                self.phase6_ui.find_open = false;
+                self.phase6_ui.search_hits.clear();
+                self.phase6_ui.active_hit_index = None;
+            } else if self.phase6_ui.read_mode {
+                self.phase6_ui.read_mode = false;
+            } else if self.text_ui.active_edit.take().is_none() {
                 self.selected_objects.clear();
                 self.selected_page = None;
                 self.drag_action = None;
@@ -2564,6 +3209,46 @@ impl RePdfApp {
                         self.apply_fit_page();
                     }
 
+                    theme::ribbon_divider(ui, p);
+
+                    ui.add_enabled_ui(has_doc, |ui| {
+                        ui.menu_button(self.phase6_ui.view_layout.label(), |ui| {
+                            for layout in ViewLayout::ALL {
+                                let sel = self.phase6_ui.view_layout == layout;
+                                if ui.selectable_label(sel, layout.label()).clicked() {
+                                    self.phase6_ui.view_layout = layout;
+                                    self.pending_page_jump = Some(self.current_page);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Read Mode (F11)").clicked() {
+                                self.phase6_ui.read_mode = !self.phase6_ui.read_mode;
+                                ui.close();
+                            }
+                        });
+                    });
+
+                    if ui
+                        .add_enabled(has_doc, egui::Button::new("Find"))
+                        .on_hover_text("Find in document (Ctrl+F)")
+                        .clicked()
+                    {
+                        self.phase6_ui.find_open = true;
+                        self.phase6_ui.find_focus_needed = true;
+                    }
+
+                    if ui
+                        .add(egui::Button::new("Cmd"))
+                        .on_hover_text("Command Palette (Ctrl+K)")
+                        .clicked()
+                    {
+                        self.phase6_ui.palette_open = true;
+                        self.phase6_ui.palette_focus_needed = true;
+                        self.phase6_ui.palette_query.clear();
+                        self.phase6_ui.palette_selected = 0;
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if theme::panel_toggle_button(
                             ui,
@@ -2637,15 +3322,21 @@ impl RePdfApp {
                     if let Some(doc) = &self.document {
                         ui.label(RichText::new(&doc.display_name).small().color(p.text_ink));
                         theme::ribbon_divider(ui, p);
-                        ui.label(
-                            RichText::new(format!(
+                        let pg_label = self.phase6_ui.label_for_page(self.current_page);
+                        let pg_text = if pg_label != (self.current_page + 1).to_string() {
+                            format!(
+                                "Page {pg_label} ({} / {})",
+                                self.current_page + 1,
+                                doc.page_count()
+                            )
+                        } else {
+                            format!(
                                 "Page {} / {}",
                                 self.current_page + 1,
                                 doc.page_count()
-                            ))
-                            .small()
-                            .color(p.text_ink),
-                        );
+                            )
+                        };
+                        ui.label(RichText::new(pg_text).small().color(p.text_ink));
                         if !self.selected_objects.is_empty() {
                             theme::ribbon_divider(ui, p);
                             ui.label(
@@ -2718,10 +3409,35 @@ impl RePdfApp {
             .show_collapsible(ui, &mut is_open, |ui| {
                 ui.horizontal(|ui| {
                     let count_text = match &self.document {
-                        Some(doc) => format!("PAGES ({})", doc.page_count()),
-                        None => "PAGES".to_string(),
+                        Some(doc) => format!("Pages ({})", doc.page_count()),
+                        None => "Pages".to_string(),
                     };
-                    ui.label(RichText::new(count_text).small().strong().color(p.text_muted));
+                    let p_active = self.phase6_ui.left_rail_tab == LeftRailTab::Thumbnails;
+                    if ui
+                        .selectable_label(p_active, RichText::new(count_text).small().strong())
+                        .clicked()
+                    {
+                        self.phase6_ui.left_rail_tab = LeftRailTab::Thumbnails;
+                    }
+                    let b_active = self.phase6_ui.left_rail_tab == LeftRailTab::Bookmarks;
+                    if ui
+                        .selectable_label(b_active, RichText::new("Outline").small().strong())
+                        .clicked()
+                    {
+                        self.phase6_ui.left_rail_tab = LeftRailTab::Bookmarks;
+                    }
+                });
+                ui.add_space(4.0);
+                if self.phase6_ui.left_rail_tab == LeftRailTab::Bookmarks {
+                    let actions = render_bookmarks_panel(ui, &mut self.phase6_ui, &p);
+                    let ctx = ui.ctx().clone();
+                    for act in actions {
+                        self.handle_phase6_action(act, &ctx);
+                    }
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("THUMBNAIL SIZE").small().color(p.text_muted));
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.add_sized(
                             [60.0, 14.0],
@@ -2846,10 +3562,11 @@ impl RePdfApp {
                             } else {
                                 p.text_muted
                             };
+                            let pg_label = self.phase6_ui.label_for_page(page_idx);
                             let badge = if page.rotation_degrees != 0 {
-                                format!("{} ({}°)", page_idx + 1, page.rotation_degrees)
+                                format!("{pg_label} ({}°)", page.rotation_degrees)
                             } else {
-                                format!("{}", page_idx + 1)
+                                pg_label
                             };
                             painter.text(
                                 Pos2::new(card_rect.center().x, card_rect.bottom() - 9.0),
@@ -3581,6 +4298,7 @@ impl RePdfApp {
     ) {
         let viewport_rect = ui.available_rect_before_wrap();
         self.last_canvas_size = viewport_rect.size();
+        self.last_canvas_viewport_rect = viewport_rect;
 
         if self.pending_fit_width
             && viewport_rect.width() > 100.0
@@ -3597,25 +4315,68 @@ impl RePdfApp {
             .input(|i| i.max_texture_side)
             .min(DEFAULT_MAX_TEXTURE_SIDE as usize) as u32;
 
-        let mut page_y_offsets = Vec::with_capacity(doc.pages.len());
-        let mut max_page_w = 0.0_f32;
+        let mut page_layouts: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
+        let mut max_row_w = 0.0_f32;
         let mut y_cursor = DESK_PADDING;
-        for page in &doc.pages {
-            let (pw, ph) = page.logical_size(self.zoom);
-            page_y_offsets.push((y_cursor, pw, ph));
-            max_page_w = max_page_w.max(pw);
-            y_cursor += ph + PAGE_GAP;
+        match self.phase6_ui.view_layout {
+            ViewLayout::Continuous => {
+                for (idx, page) in doc.pages.iter().enumerate() {
+                    let (pw, ph) = page.logical_size(self.zoom);
+                    page_layouts.push((idx, 0.0, y_cursor, pw, ph));
+                    max_row_w = max_row_w.max(pw);
+                    y_cursor += ph + PAGE_GAP;
+                }
+            }
+            ViewLayout::SinglePage => {
+                let idx = self.current_page.min(doc.pages.len().saturating_sub(1));
+                let (pw, ph) = doc.pages[idx].logical_size(self.zoom);
+                page_layouts.push((idx, 0.0, y_cursor, pw, ph));
+                max_row_w = pw;
+                y_cursor += ph + PAGE_GAP;
+            }
+            ViewLayout::TwoUp => {
+                let mut idx = 0;
+                while idx < doc.pages.len() {
+                    let (lw, lh) = doc.pages[idx].logical_size(self.zoom);
+                    if idx + 1 < doc.pages.len() {
+                        let (rw, rh) = doc.pages[idx + 1].logical_size(self.zoom);
+                        let row_w = lw + PAGE_GAP + rw;
+                        let row_h = lh.max(rh);
+                        page_layouts.push((idx, -row_w * 0.5, y_cursor + (row_h - lh) * 0.5, lw, lh));
+                        page_layouts.push((
+                            idx + 1,
+                            -row_w * 0.5 + lw + PAGE_GAP,
+                            y_cursor + (row_h - rh) * 0.5,
+                            rw,
+                            rh,
+                        ));
+                        max_row_w = max_row_w.max(row_w);
+                        y_cursor += row_h + PAGE_GAP;
+                        idx += 2;
+                    } else {
+                        page_layouts.push((idx, -lw * 0.5, y_cursor, lw, lh));
+                        max_row_w = max_row_w.max(lw);
+                        y_cursor += lh + PAGE_GAP;
+                        idx += 1;
+                    }
+                }
+            }
         }
         let total_content_h = (y_cursor - PAGE_GAP + DESK_PADDING).max(viewport_rect.height());
-        let total_content_w = (max_page_w + DESK_PADDING * 2.0).max(viewport_rect.width());
+        let total_content_w = (max_row_w + DESK_PADDING * 2.0).max(viewport_rect.width());
 
-        if let Some(target_idx) = self.pending_page_jump.take()
-            && let Some((page_y, _, _)) = page_y_offsets.get(target_idx)
-        {
-            let target_y = (page_y - DESK_PADDING * 0.5).max(0.0);
-            self.pending_scroll_offset = Some(ScrollTarget {
-                offset: Vec2::new(self.canvas_scroll_offset.x, target_y),
-            });
+        if let Some(target_idx) = self.pending_page_jump.take() {
+            if self.phase6_ui.view_layout == ViewLayout::SinglePage {
+                self.current_page = target_idx.min(doc.pages.len().saturating_sub(1));
+                self.pending_scroll_offset = Some(ScrollTarget { offset: Vec2::ZERO });
+            } else if let Some((_, _, page_y, _, _)) =
+                page_layouts.iter().find(|(pi, _, _, _, _)| *pi == target_idx)
+            {
+                let target_y = (*page_y - DESK_PADDING * 0.5).max(0.0);
+                self.pending_scroll_offset = Some(ScrollTarget {
+                    offset: Vec2::new(self.canvas_scroll_offset.x, target_y),
+                });
+            }
         }
 
         let pointer_in_canvas = ui
@@ -3708,23 +4469,27 @@ impl RePdfApp {
             let mut fallback_draws = Vec::new();
             let mut exact_hits = Vec::new();
 
-            for (page_idx, (y_off, pw, ph)) in page_y_offsets.iter().enumerate() {
-                let page_center_y = *y_off + *ph * 0.5;
+            for &(page_idx, rel_x, y_off, pw, ph) in &page_layouts {
+                let page_center_y = y_off + ph * 0.5;
                 let dist = (page_center_y - viewport_center_y).abs();
                 if dist < closest_dist {
                     closest_dist = dist;
                     closest_page = page_idx;
                 }
 
-                let page_bottom = *y_off + *ph;
-                if page_bottom < cull_top || *y_off > cull_bottom {
+                let page_bottom = y_off + ph;
+                if page_bottom < cull_top || y_off > cull_bottom {
                     continue;
                 }
 
-                let page_left = canvas_rect.left() + ((total_content_w - *pw) * 0.5).max(0.0);
+                let page_left = if self.phase6_ui.view_layout == ViewLayout::TwoUp {
+                    canvas_rect.left() + total_content_w * 0.5 + rel_x
+                } else {
+                    canvas_rect.left() + ((total_content_w - pw) * 0.5).max(0.0)
+                };
                 let page_rect = Rect::from_min_size(
-                    Pos2::new(page_left, canvas_rect.top() + *y_off),
-                    Vec2::new(*pw, *ph),
+                    Pos2::new(page_left, canvas_rect.top() + y_off),
+                    Vec2::new(pw, ph),
                 );
                 let srect = ScreenRect::new(
                     page_rect.left(),
@@ -3782,7 +4547,40 @@ impl RePdfApp {
                 }
             }
 
-            if interactive_mode {
+            // Paint translucent search match highlights across visible pages.
+            if !self.phase6_ui.search_hits.is_empty() {
+                let active_hi = self.phase6_ui.active_hit_index;
+                for (hi, hit) in self.phase6_ui.search_hits.iter().enumerate() {
+                    let Some(&sr) = visible_page_rects.get(&hit.page_index) else {
+                        continue;
+                    };
+                    let Some(page_m) = doc.pages.get(hit.page_index) else {
+                        continue;
+                    };
+                    let xform = PageCoordinateTransform::new(page_m.crop_box, page_m.rotation_degrees, sr);
+                    let is_active = active_hi == Some(hi);
+                    let fill = if is_active {
+                        Color32::from_rgba_unmultiplied(193, 95, 60, 105)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 213, 79, 95)
+                    };
+                    for r_pt in &hit.rects_pt {
+                        let s = xform.pdf_rect_to_screen(*r_pt);
+                        let rr = Rect::from_min_max(Pos2::new(s.min_x, s.min_y), Pos2::new(s.max_x, s.max_y));
+                        ui.painter().rect_filled(rr, CornerRadius::same(2), fill);
+                        if is_active {
+                            ui.painter().rect_stroke(
+                                rr,
+                                CornerRadius::same(2),
+                                Stroke::new(1.5, p.accent_primary),
+                                StrokeKind::Outside,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if interactive_mode && !self.phase6_ui.read_mode {
                 self.interact_and_paint_overlays(ui, p, doc, &visible_page_rects);
             }
         });
@@ -4546,15 +5344,72 @@ impl eframe::App for RePdfApp {
         let ctx = ui.ctx().clone();
         self.track_window_transitions(&ctx);
         self.drain_worker_events(&ctx);
+        self.tick_autosave_recovery();
+        self.handle_window_close_guard(&ctx);
         self.handle_dropped_files(&ctx);
         self.handle_keyboard_shortcuts(&ctx);
 
         self.render_integrated_titlebar(ui);
-        self.render_top_ribbon(ui);
-        self.render_status_bar(ui);
-        self.render_left_rail(ui);
-        self.render_right_inspector(ui);
+        if !self.phase6_ui.read_mode {
+            self.render_top_ribbon(ui);
+            let pal_tab = self.palette();
+            let mut tab_actions = Vec::new();
+            if !self.phase6_ui.tabs.is_empty() {
+                egui::Panel::top("doc_tab_strip")
+                    .frame(Frame::new().fill(pal_tab.bg_chrome))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        tab_actions = render_tab_strip(ui, &self.phase6_ui, &pal_tab);
+                    });
+            }
+            for act in tab_actions {
+                self.handle_phase6_action(act, &ctx);
+            }
+            self.render_status_bar(ui);
+            self.render_left_rail(ui);
+            self.render_right_inspector(ui);
+        }
         self.render_central_canvas(ui);
+
+        if self.phase6_ui.read_mode {
+            egui::Area::new(egui::Id::unique("repdf_exit_read_mode"))
+                .anchor(Align2::RIGHT_TOP, Vec2::new(-14.0, 42.0))
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Exit Read (F11)").color(Color32::WHITE))
+                                .fill(self.palette().accent_primary),
+                        )
+                        .clicked()
+                    {
+                        self.phase6_ui.read_mode = false;
+                    }
+                });
+        }
+
+        let pal = self.palette();
+        let find_actions = render_find_bar(
+            &ctx,
+            self.last_canvas_viewport_rect,
+            &mut self.phase6_ui,
+            &pal,
+        );
+        for act in find_actions {
+            self.handle_phase6_action(act, &ctx);
+        }
+        let palette_actions = render_command_palette(&ctx, &mut self.phase6_ui, &pal);
+        for act in palette_actions {
+            self.handle_phase6_action(act, &ctx);
+        }
+        let rec_actions = render_recovery_modal(&ctx, &self.phase6_ui, &pal);
+        for act in rec_actions {
+            self.handle_phase6_action(act, &ctx);
+        }
+        let close_actions = render_close_confirm_modal(&ctx, &self.phase6_ui, &pal);
+        for act in close_actions {
+            self.handle_phase6_action(act, &ctx);
+        }
 
         self.render_drag_overlay(&ctx);
         self.render_password_modal(&ctx);
@@ -4563,7 +5418,6 @@ impl eframe::App for RePdfApp {
         {
             self.handle_metadata_action(meta_act);
         }
-        let pal = self.palette();
         if let Some(p5_act) = render_forms_modal(&ctx, pal, &mut self.phase5_ui) {
             self.handle_phase5_action(p5_act);
         }

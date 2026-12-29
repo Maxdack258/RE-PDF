@@ -23,6 +23,9 @@ use crate::forms::{
     FormFieldInfo, FormFieldUpdate, apply_form_values, flatten_acroforms, inspect_form_fields,
 };
 use crate::metadata::{MetadataDocument, MetadataMutation, read_metadata_from_bytes};
+use crate::navigation::{
+    BookmarkNode, SearchHit, extract_bookmarks, make_search_snippet, resolve_page_labels,
+};
 use crate::ocr::{embed_invisible_ocr_layer, run_windows_ocr_rgba};
 use crate::pages::{PageOperation, apply_page_operation, extract_pages};
 use crate::pdfium_loader::{PdfiumSearchConfig, load_pdfium};
@@ -30,6 +33,7 @@ use crate::redaction::{RedactionMark, RedactionSummary, apply_redactions};
 use crate::save::{Stage2SaveOptions, commit_stage2_atomic};
 use crate::stream_patch::{
     OriginalObjMeta, PagePatchOp, PageStreamPatch, PatchedTextPayload, apply_stream_patches,
+    check_page_font_missing_chars,
 };
 use crate::text::{TextObjectInfo, TextStyle, compute_aligned_line_x, estimate_text_width_pt};
 use image::{DynamicImage, RgbaImage};
@@ -38,7 +42,8 @@ use pdfium_render::prelude::{
     PdfFontBuiltin, PdfFontToken, PdfFontWeight, PdfMatrix, PdfPage,
     PdfPageContentRegenerationStrategy, PdfPageImageObject, PdfPageObject, PdfPageObjectCommon,
     PdfPageObjectType, PdfPageObjectsCommon, PdfPageRenderRotation, PdfPageTextObject, PdfPoints,
-    PdfRenderConfig, Pdfium, PdfiumError, PdfiumInternalError,
+    PdfRenderConfig, PdfSearchDirection, PdfSearchOptions, Pdfium, PdfiumError,
+    PdfiumInternalError,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -239,6 +244,22 @@ pub enum WorkerCommand {
         generation: u64,
         page_indices: Vec<usize>,
     },
+    LoadNavigation {
+        generation: u64,
+    },
+    SearchDocument {
+        generation: u64,
+        query: String,
+        case_sensitive: bool,
+    },
+    ExtractPageText {
+        generation: u64,
+        page_index: usize,
+    },
+    SnapshotBytes {
+        generation: u64,
+        request_id: u64,
+    },
     Shutdown,
 }
 
@@ -371,6 +392,26 @@ pub enum WorkerEvent {
         generation: u64,
         pages_processed: usize,
         words_found: usize,
+    },
+    NavigationLoaded {
+        generation: u64,
+        bookmarks: Vec<BookmarkNode>,
+        page_labels: Vec<String>,
+    },
+    SearchResults {
+        generation: u64,
+        query: String,
+        hits: Vec<SearchHit>,
+    },
+    PageTextExtracted {
+        generation: u64,
+        page_index: usize,
+        text: String,
+    },
+    BytesSnapshotted {
+        generation: u64,
+        request_id: u64,
+        bytes: Arc<[u8]>,
     },
     OperationFailed {
         generation: u64,
@@ -664,11 +705,12 @@ impl<'a> SessionState<'a> {
 
         let token = match resolved {
             ResolvedFont::SystemTrueType { bytes, .. } => {
-                // First try non-CID TrueType for clean WinAnsi metrics; fall back to CID Unicode
-                // when any character falls outside basic Latin-1/Windows-1252.
+                // Use CID TrueType mode for consistent space advance widths and Unicode
+                // coverage in PDFium's live renderer (`is_cid = false` drops spaces on Segoe UI).
+                let _ = needs_cid;
                 doc.fonts_mut()
-                    .load_true_type_from_bytes(&bytes, needs_cid)
-                    .or_else(|_| doc.fonts_mut().load_true_type_from_bytes(&bytes, !needs_cid))
+                    .load_true_type_from_bytes(&bytes, true)
+                    .or_else(|_| doc.fonts_mut().load_true_type_from_bytes(&bytes, false))
                     .map_err(|e| format!("Failed to load system font: {e}"))?
             }
             ResolvedFont::BuiltInStd14 { variant, .. } => {
@@ -2545,7 +2587,8 @@ impl<'a> SessionState<'a> {
                         && let Some(lead_text) = lead_obj.as_text_object()
                     {
                         let orig_font = lead_text.font();
-                        let can_try_orig = if let Ok(data) = orig_font.data() {
+                        let orig_font_name = orig_font.name();
+                        let mut can_try_orig = if let Ok(data) = orig_font.data() {
                             match check_font_bytes_glyph_coverage(&data, 0, &new_text) {
                                 Some(missing) => {
                                     if !missing.is_empty() {
@@ -2556,13 +2599,33 @@ impl<'a> SessionState<'a> {
                                     }
                                     missing.is_empty()
                                 }
-                                // Non-TTF/OTF embedded stream (e.g. Type1/CFF) — try PDFium directly
-                                // and verify exact round-trip text below.
+                                // Non-TTF/OTF embedded stream (e.g. Type1/CFF) — inspect PDF
+                                // `/Widths` + `/FontDescriptor /CharSet` before allowing reuse!
                                 None => true,
                             }
                         } else {
                             !original_was_subset
                         };
+                        if can_try_orig
+                            && self.active_password.is_none()
+                            && let Some(raw_bytes) = self
+                                .source_bytes
+                                .clone()
+                                .or_else(|| self.active_path.as_ref().and_then(|p| std::fs::read(p).ok()))
+                            && let Some(missing) = check_page_font_missing_chars(
+                                &raw_bytes,
+                                page_index,
+                                &orig_font_name,
+                                &new_text,
+                            )
+                            && !missing.is_empty()
+                        {
+                            let sample: String = missing.iter().take(4).collect();
+                            fallback_note_override = Some(format!(
+                                "Original PDF font is missing glyph(s) `{sample}`; matched a full Windows font."
+                            ));
+                            can_try_orig = false;
+                        }
 
                         if can_try_orig
                             && let Some((_, doc)) = self.active_doc.as_ref()
@@ -2747,6 +2810,8 @@ impl<'a> SessionState<'a> {
                     Ok((orig_entries, active_indices, select)) => {
                         self.dirty_pages.insert(page_index);
                         // Detach original UIDs in descending order matching `orig_entries`.
+                        // Unwrap previously-`Added` objects back to their true `Original(_)` UIDs
+                        // so double-editing a text block NEVER breaks lossless `lopdf` patching!
                         let mut detached_uids_rev = Vec::with_capacity(orig_entries.len());
                         let mut replaced_orig_uids = Vec::with_capacity(orig_entries.len());
                         for &(idx, _) in orig_entries.iter().rev() {
@@ -2756,7 +2821,24 @@ impl<'a> SessionState<'a> {
                             self.shift_index_maps_on_remove(page_index, idx);
                             if let Some(u) = uid {
                                 detached_uids_rev.push(u);
-                                replaced_orig_uids.push(u);
+                                match self.obj_meta.get(&u) {
+                                    Some(TrackedObjectMeta::Original(_)) => {
+                                        if !replaced_orig_uids.contains(&u) {
+                                            replaced_orig_uids.push(u);
+                                        }
+                                    }
+                                    Some(TrackedObjectMeta::Added {
+                                        replaced_orig_uids: prev,
+                                        ..
+                                    }) => {
+                                        for &pu in prev {
+                                            if !replaced_orig_uids.contains(&pu) {
+                                                replaced_orig_uids.push(pu);
+                                            }
+                                        }
+                                    }
+                                    None => {}
+                                }
                             } else {
                                 detached_uids_rev.push(0);
                             }
@@ -3289,6 +3371,151 @@ impl<'a> SessionState<'a> {
                     Err(message) => self.emit(WorkerEvent::OperationFailed { generation, message }),
                 }
             }
+            WorkerCommand::LoadNavigation { generation } => {
+                let raw_bytes = if self.active_password.is_none() {
+                    self.source_bytes.clone().or_else(|| {
+                        self.active_path
+                            .as_ref()
+                            .and_then(|p| std::fs::read(p).ok())
+                    })
+                } else {
+                    self.snapshot_document_bytes(generation).ok()
+                };
+                let page_count = self
+                    .active_doc
+                    .as_ref()
+                    .map(|(_, doc)| usize::try_from(doc.pages().len()).unwrap_or(0))
+                    .unwrap_or(0);
+                let (bookmarks, page_labels) = if let Some(bytes) = raw_bytes {
+                    (
+                        extract_bookmarks(&bytes),
+                        resolve_page_labels(&bytes, page_count),
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        (1..=page_count).map(|i| i.to_string()).collect(),
+                    )
+                };
+                self.emit(WorkerEvent::NavigationLoaded {
+                    generation,
+                    bookmarks,
+                    page_labels,
+                });
+            }
+            WorkerCommand::SearchDocument {
+                generation,
+                query,
+                case_sensitive,
+            } => {
+                let trimmed = query.trim().to_string();
+                if trimmed.is_empty() {
+                    self.emit(WorkerEvent::SearchResults {
+                        generation,
+                        query,
+                        hits: Vec::new(),
+                    });
+                    return true;
+                }
+                let Some((doc_gen, doc)) = self.active_doc.as_ref() else {
+                    return true;
+                };
+                if *doc_gen != generation {
+                    return true;
+                }
+                let page_count = usize::try_from(doc.pages().len()).unwrap_or(0);
+                let opts = PdfSearchOptions::new().match_case(case_sensitive);
+                let mut hits = Vec::new();
+                const MAX_HITS: usize = 500;
+
+                for page_index in 0..page_count {
+                    if hits.len() >= MAX_HITS {
+                        break;
+                    }
+                    let page_text_res = if let Some(live_page) = self.live_pages.get(&page_index) {
+                        live_page.text().ok().map(|pt| {
+                            let full = pt.all();
+                            let matches = collect_pdf_search_matches(&pt, &trimmed, &opts, MAX_HITS - hits.len());
+                            (full, matches)
+                        })
+                    } else if let Ok(pidx) = i32::try_from(page_index)
+                        && let Ok(page) = doc.pages().get(pidx)
+                    {
+                        page.text().ok().map(|pt| {
+                            let full = pt.all();
+                            let matches = collect_pdf_search_matches(&pt, &trimmed, &opts, MAX_HITS - hits.len());
+                            (full, matches)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((full_text, matches)) = page_text_res {
+                        for (match_text, rects_pt) in matches {
+                            let needle = if case_sensitive {
+                                match_text.clone()
+                            } else {
+                                match_text.to_ascii_lowercase()
+                            };
+                            let hay = if case_sensitive {
+                                full_text.clone()
+                            } else {
+                                full_text.to_ascii_lowercase()
+                            };
+                            let snippet = hay
+                                .find(&needle)
+                                .map(|b| make_search_snippet(&full_text, b, b + needle.len()))
+                                .unwrap_or_else(|| match_text.clone());
+                            hits.push(SearchHit {
+                                page_index,
+                                match_text,
+                                snippet,
+                                rects_pt,
+                            });
+                        }
+                    }
+                }
+                self.emit(WorkerEvent::SearchResults {
+                    generation,
+                    query,
+                    hits,
+                });
+            }
+            WorkerCommand::ExtractPageText {
+                generation,
+                page_index,
+            } => {
+                let text = if let Some(live_page) = self.live_pages.get(&page_index) {
+                    live_page.text().map(|t| t.all()).unwrap_or_default()
+                } else if let Some((doc_gen, doc)) = self.active_doc.as_ref()
+                    && *doc_gen == generation
+                    && let Ok(pidx) = i32::try_from(page_index)
+                    && let Ok(page) = doc.pages().get(pidx)
+                {
+                    page.text().map(|t| t.all()).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                self.emit(WorkerEvent::PageTextExtracted {
+                    generation,
+                    page_index,
+                    text,
+                });
+            }
+            WorkerCommand::SnapshotBytes {
+                generation,
+                request_id,
+            } => match self.snapshot_document_bytes(generation) {
+                Ok(bytes) => {
+                    self.emit(WorkerEvent::BytesSnapshotted {
+                        generation,
+                        request_id,
+                        bytes: Arc::from(bytes),
+                    });
+                }
+                Err(message) => {
+                    self.emit(WorkerEvent::OperationFailed { generation, message });
+                }
+            },
         }
         true
     }
@@ -3397,6 +3624,39 @@ fn build_text_line_objects<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn collect_pdf_search_matches(
+    page_text: &pdfium_render::prelude::PdfPageText<'_>,
+    query: &str,
+    opts: &PdfSearchOptions,
+    limit: usize,
+) -> Vec<(String, Vec<PdfRectPt>)> {
+    let Ok(search) = page_text.search(query, opts) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for segs in search.iter(PdfSearchDirection::SearchForward) {
+        if out.len() >= limit {
+            break;
+        }
+        let mut rects = Vec::new();
+        let mut text = String::new();
+        for seg in segs.iter() {
+            text.push_str(&seg.text());
+            let b = seg.bounds();
+            rects.push(PdfRectPt::new(
+                b.left().value,
+                b.bottom().value,
+                b.right().value,
+                b.top().value,
+            ));
+        }
+        if !rects.is_empty() {
+            out.push((text, rects));
+        }
+    }
+    out
+}
+
 fn build_text_line_objects_with_scale<'a>(
     doc: &PdfDocument<'a>,
     font_token: impl pdfium_render::prelude::ToPdfFontToken + Copy,

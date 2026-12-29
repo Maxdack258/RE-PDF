@@ -14,6 +14,7 @@ pub mod fonts;
 pub mod forms;
 pub mod history;
 pub mod metadata;
+pub mod navigation;
 pub mod ocr;
 pub mod pages;
 pub mod pdfium_loader;
@@ -53,6 +54,12 @@ pub use metadata::{
     build_synced_xmp_packet, diff_metadata, read_metadata_from_bytes, read_metadata_from_doc,
     validate_xml_well_formed,
 };
+pub use navigation::{
+    BookmarkNode, FilteredBookmark, PALETTE_COMMANDS, PaletteCommand, RecoveryEntry, SearchHit,
+    ViewLayout, clear_recovery_entry, default_recovery_dir, extract_bookmarks,
+    filter_bookmarks, filter_palette_commands, list_recovery_entries, make_search_snippet,
+    resolve_page_labels, save_recovery_snapshot,
+};
 pub use ocr::{OcrWordResult, embed_invisible_ocr_layer, run_windows_ocr_rgba};
 pub use pages::{
     CropMarginsPt, PageOperation, apply_page_operation, delete_pages, duplicate_pages,
@@ -73,7 +80,7 @@ pub use signatures::{
 };
 pub use stream_patch::{
     OriginalObjMeta, PagePatchOp, PageStreamPatch, PatchedTextPayload, StreamPatchOutcome,
-    apply_stream_patches,
+    apply_stream_patches, check_page_font_missing_chars,
 };
 pub use text::{
     TextAlign, TextBlock, TextObjectInfo, TextRun, TextStyle, cluster_text_runs,
